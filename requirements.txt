@@ -1,0 +1,30 @@
+# Runtime dependencies for Three_layer_HyperRAG
+# Tested with the existing DynKGRAG conda environment.
+torch>=2.0.0
+numpy>=1.24.0
+tiktoken>=0.5.0
+openai>=1.0.0
+sentence-transformers>=3.0.0
+transformers>=4.30.0
+nano-vectordb>=0.0.4
+pydantic>=2.0.0
+aiohttp>=3.8
+tenacity>=8.0
+scipy>=1.10
+
+# GraphRAG-Bench official metrics used by graphrag_bench/eval4.py
+langchain-core>=0.3
+rouge-score>=0.1
+json5
+json-repair
+
+# Document readers used by graph_build/build_hyperrag_db.py (.pdf/.docx inputs)
+PyPDF2>=3.0
+docx2txt
+
+# Notes:
+# - `hyperrag/` (original HyperRAG query/graph-building implementation) and
+#   `hyperdb/` (HypergraphDB) are vendored inside this project, so they do not
+#   need to be installed separately.
+# - `aioboto3` is only imported lazily by optional AWS Bedrock helpers in
+#   hyperrag/llm.py and is not required for the experiments in this project.
