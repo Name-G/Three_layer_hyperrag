@@ -1,21 +1,15 @@
-"""新 32 题：方法图路径版（HyperRAG 两路合并候选 + 路径枚举 + DDE/K-HNN 路径打分）。
+"""Three-layer path-scorer retrieval and delivery.
 
-与 108 的区别：
-  - 108 是对候选超边做“成员三元组直接重排”；
-  - 本脚本按方法图：以候选实体为种子，在候选超边/边上枚举 seed→e1→member→e2（≤2 跳）
-    路径，用 MLP(DDE) 或 K-HNN 打分器给路径上的边打分，路径分=路径边分均值，
-    再按路径排序选超边/实体。
-  - 最终交付按第二种预算口径（与 96_ehr_path_scorer.py 一致）：
-      * 每个检索单元（layered 的每层 / flat 的统一池）：
-        sources ≤ 3200 token（HyperRAG 两路合计），
-        超边最多 10 条且 description 累计 ≤ 3200 token，
-        实体最多 10 个；
-      * 不使用 sentence-level MMR；输出字段仍是 Entities / Hyperedges / Sources。
+Pipeline:
+  1. Start from the candidate structure produced by ``three_layer/retrieve.py``.
+  2. Enumerate seed -> hyperedge -> member -> hyperedge paths per retrieval unit.
+  3. Score path triplets with the trained MLP scorer and aggregate edge scores.
+  4. Select hyperedges and entities and render the per-unit context.
 
-用法：
-  python scripts/109_newq_path_scorer.py --variant dde
-  python scripts/109_newq_path_scorer.py --variant khnn --answer \
-      --base-url http://127.0.0.1:8081/v1 --model Qwen3.8-27B --tag qwen3.8_27b
+Delivery caps per retrieval unit: at most 10 hyperedges and 10 entities,
+description tokens <= 3200, source tokens <= 3200.  Layered mode applies the
+caps independently to patient, guideline and UMLS layers; flat mode applies
+one set of caps to the unified pool.
 """
 from __future__ import annotations
 
@@ -37,7 +31,8 @@ if str(ROOT) not in sys.path:
 
 from openai import AsyncOpenAI  # noqa: E402
 from config import OUTPUT_ROOT, MODEL_ROOT, LLM_BASE_URL, LLM_MODEL  # noqa: E402
-from common.struct_features import make_features, khnn_local_features  # noqa: E402
+from common.run_spec import add_dataset_args, dataset_dir, output_file, validate_dataset_size  # noqa: E402
+from common.struct_features import make_features  # noqa: E402
 from common.scoring import (  # noqa: E402
     MLP, edge_text, edge_members, link_topics, primary_layer,
     layer_of_layers, build_embedding_cache, mean_robust,
@@ -48,13 +43,12 @@ from three_layer import retrieve as nq  # noqa: E402
 from three_layer import answer_judge as am  # noqa: E402
 from three_layer import coverage as covmod  # noqa: E402
 
-RAW = OUTPUT_ROOT / "three_layer" / "newq_retrieval" / "raw_results_new.json"
-OUT_ROOT = OUTPUT_ROOT / "three_layer" / "newq_path_scorer"
+RAW = OUTPUT_ROOT / "three_layer" / "raw_results.json"
+OUT_ROOT = OUTPUT_ROOT / "three_layer" / "path_scorer"
 MODES = nq.MODES
 LAYERS = ["patient", "guideline", "umls"]
 SCORERS = {
     "dde": {"ckpt": "model_medical_cross_sh.pt", "struct": "dde"},
-    "khnn": {"ckpt": "model_medical_khnn_local_cross_sh.pt", "struct": "khnn_local"},
 }
 
 
@@ -94,7 +88,7 @@ def select_sources(text_units, enc, max_tokens):
 def score_unit(q, edges, entities, seed_names, variant, ckpt, struct_kind,
                name_vecs, edge_vecs, qv, question_text, qwords, enc,
                max_edges, max_ent, max_rel_tok, scorer_topn):
-    """在给定候选边集合上枚举路径并用打分器给边/路径打分，返回选中的边、实体、统计。"""
+    """Enumerate paths on candidate edges, score them and return selected edges/entities."""
     ents_map = {str(e.get("entity_name")): e for e in entities}
     stats = {"n_cand_edges": len(edges), "n_paths": 0, "n_scored_edges": 0,
              "n_topics": 0, "selected_edges": 0}
@@ -110,8 +104,7 @@ def score_unit(q, edges, entities, seed_names, variant, ckpt, struct_kind,
     cand_edges = []
     seen_keys = set()
     for e in edges:
-        # 与 108 的边文本特征构造一致：每条边最多取 8 个成员，避免长指南超边
-        # 在路径三元组/MLP 特征上造成组合爆炸。
+        # Keep at most 8 members per hyperedge to bound path-triplet construction.
         members = edge_members(e, 8)
         if len(members) < 2:
             continue
@@ -218,24 +211,14 @@ def score_unit(q, edges, entities, seed_names, variant, ckpt, struct_kind,
     esc = defaultdict(float)
     if tri:
         feats, edge_of = [], []
-        if struct_kind == "khnn_local":
-            kf = khnn_local_features(tri, topics)
-            for h, rel, t in tri:
-                sfeat = kf.get((h, rel, t))
-                if sfeat is None:
-                    continue
-                ei = int(rel.split("<hyperedge>")[1])
-                feats.append(np.concatenate([qv, name_vecs[h], edge_vec[ei], name_vecs[t], sfeat]))
-                edge_of.append(ei)
-        else:
-            dde = make_features(tri, topics, "dde")
-            for h, rel, t in tri:
-                if h not in dde or t not in dde:
-                    continue
-                ei = int(rel.split("<hyperedge>")[1])
-                feats.append(np.concatenate([qv, name_vecs[h], edge_vec[ei], name_vecs[t],
-                                             dde[h], dde[t]]))
-                edge_of.append(ei)
+        dde = make_features(tri, topics, "dde")
+        for h, rel, t in tri:
+            if h not in dde or t not in dde:
+                continue
+            ei = int(rel.split("<hyperedge>")[1])
+            feats.append(np.concatenate([qv, name_vecs[h], edge_vec[ei], name_vecs[t],
+                                         dde[h], dde[t]]))
+            edge_of.append(ei)
         if feats:
             X = np.stack(feats).astype(np.float32)
             if X.shape[1] != ckpt["dim"]:
@@ -407,14 +390,20 @@ def build_context(sel_struct, layer_notes):
 
 
 async def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--variant", choices=sorted(SCORERS), required=True)
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--variant", choices=sorted(SCORERS), default="dde")
     ap.add_argument("--raw", default=str(RAW))
+    ap.add_argument("--questions", default="", help="Question JSON file (default: configured three-layer questions)")
     ap.add_argument("--out-root", default=str(OUT_ROOT))
+    add_dataset_args(ap)
     ap.add_argument("--scorer", default="")
     ap.add_argument("--scorer-dir", default=str(MODEL_ROOT))
     ap.add_argument("--struct", default="")
     ap.add_argument("--scorer-topn", type=int, default=200)
+    ap.add_argument("--max-entities", type=int, default=10)
+    ap.add_argument("--max-hyperedges", type=int, default=10)
+    ap.add_argument("--max-source-tokens", type=int, default=3200)
+    ap.add_argument("--max-relation-tokens", type=int, default=3200)
     ap.add_argument("--answer", action="store_true")
     ap.add_argument("--modes", default=",".join(MODES))
     ap.add_argument("--base-url", default=LLM_BASE_URL)
@@ -432,15 +421,19 @@ async def main():
 
     raw = json.loads(Path(args.raw).read_text(encoding="utf-8"))
     out_root = Path(args.out_root); out_root.mkdir(parents=True, exist_ok=True)
-    out_dir = out_root / f"scorer_{args.variant}"; out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = dataset_dir(out_root, args); out_dir.mkdir(parents=True, exist_ok=True)
     cfg = SCORERS[args.variant]
     ckpt_path = Path(args.scorer) if args.scorer else Path(args.scorer_dir) / cfg["ckpt"]
     struct_kind = args.struct or cfg["struct"]
 
     t0 = time.time()
-    name_vecs, edge_vecs = build_embedding_cache(raw, out_root, MODES)
+    name_vecs, edge_vecs = build_embedding_cache(raw, out_dir, MODES)
     model = v2.get_model()
-    questions = {q["id"]: q for q in nq.load_new_questions()}
+    questions = {q["id"]: q for q in nq.load_new_questions(args.questions or None)}
+    validate_dataset_size(args, len(raw), "questions in raw results")
+    if len(questions) != args.dataset_size:
+        raise SystemExit(f"dataset size mismatch: --dataset-size={args.dataset_size}, "
+                         f"but question file contains {len(questions)} questions")
     qids = sorted(raw.keys())
     qvecs = {qid: model.encode([questions[qid]["question"]], convert_to_numpy=True,
                                normalize_embeddings=True, show_progress_bar=False)[0].astype(np.float32)
@@ -466,7 +459,9 @@ async def main():
         for mode in MODES:
             sel_struct, st = select_struct(
                 qid, q, entry[mode], mode, args.variant, ckpt, struct_kind,
-                name_vecs, edge_vecs, qvecs[qid], enc, args.scorer_topn)
+                name_vecs, edge_vecs, qvecs[qid], enc, args.scorer_topn,
+                args.max_hyperedges, args.max_entities,
+                args.max_source_tokens, args.max_relation_tokens)
             e2 = copy.deepcopy(entry[mode])
             e2["structured"] = sel_struct
             e2["layer_notes"] = entry[mode].get("layer_notes")
@@ -490,9 +485,9 @@ async def main():
         if qi % 8 == 0 or qi == len(qids):
             print(f"[path-scorer:{args.variant}] {qi}/{len(qids)} {time.time()-t0:.1f}s", flush=True)
 
-    (out_dir / "raw_results_path.json").write_text(
+    output_file(out_root, args, "raw_results_path", args.variant).write_text(
         json.dumps(out_raw, ensure_ascii=False, indent=1), encoding="utf-8")
-    (out_dir / "contexts.json").write_text(
+    output_file(out_root, args, "contexts", args.variant).write_text(
         json.dumps(contexts, ensure_ascii=False, indent=1), encoding="utf-8")
 
     rep = {mode: mean_robust(per_question, mode, qids) for mode in MODES}
@@ -516,10 +511,13 @@ async def main():
         },
         "layer_stats": all_stats,
     }
-    (out_dir / "summary_retrieval_robust.json").write_text(
+    output_file(out_root, args, "summary_retrieval", args.variant).write_text(
         json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    lines = [f"# 新 32 题路径版检索覆盖（{args.variant} 打分器，HyperRAG 两路合并 + 路径枚举）", "",
-             "交付预算：每个检索单元 sources≤3200 token、超边≤10 且 desc≤3200 token、实体≤10。", "",
+    slug = f"{args.dataset_name}_{args.dataset_size}"
+    lines = [f"# Path-scorer retrieval summary ({args.variant}, {slug})", "",
+             f"Per-unit caps: sources <= {args.max_source_tokens} tokens, "
+             f"hyperedges <= {args.max_hyperedges} and description <= {args.max_relation_tokens} tokens, "
+             f"entities <= {args.max_entities}.", "",
              "| mode | P | G | U(applicable) | joint_full | joint_mean | ctx_chars | ent | edge | src | high_order_edges |",
              "|---|---|---|---|---|---|---|---|---|---|---|"]
     for mode in MODES:
@@ -533,7 +531,8 @@ async def main():
     lines.append(f"- mean paths: {out['scorer_stats']['mean_paths']}")
     lines.append(f"- mean candidate edges: {out['scorer_stats']['mean_cand_edges']}")
     lines.append(f"- mean scored edges: {out['scorer_stats']['mean_scored_edges']}")
-    (out_dir / "summary_retrieval_robust.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    output_file(out_root, args, "summary_retrieval", args.variant, ext=".md").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines), flush=True)
 
     if args.answer:
@@ -542,7 +541,7 @@ async def main():
         judge_client = AsyncOpenAI(api_key="no-need", base_url=args.judge_base_url or args.base_url, timeout=600)
         disable_thinking = not args.no_disable_thinking
         sem = asyncio.Semaphore(args.workers)
-        ans_path = out_dir / f"answers_new_{args.tag}.json"
+        ans_path = output_file(out_root, args, "answers", f"{args.tag}_{args.variant}")
         answers = json.loads(ans_path.read_text(encoding="utf-8")) if ans_path.exists() else {}
 
         todo_a = [(qid, m) for qid in qids for m in modes
@@ -609,15 +608,16 @@ async def main():
                     "ans_cov": round(sum(j["point_coverage"] for j in judged) / len(judged), 3),
                     "verdicts": dict(Counter(j["verdict"] for j in judged)),
                 }
-        (out_dir / f"answer_summary_new_{args.tag}.json").write_text(
+        output_file(out_root, args, "answer_summary", f"{args.tag}_{args.variant}").write_text(
             json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-        alines = [f"# 新 32 题路径版答案/judge（{args.variant} 打分器）", "",
+        alines = [f"# Path-scorer answer/judge summary ({args.variant}, {slug})", "",
                   "| mode | n | ans_cov | verdicts |", "|---|---|---|---|"]
         for m in modes:
             if m in report:
                 r = report[m]
                 alines.append(f"| {m} | {r['n']} | {r['ans_cov']:.3f} | {r['verdicts']} |")
-        (out_dir / "answer_summary.md").write_text("\n".join(alines) + "\n", encoding="utf-8")
+        output_file(out_root, args, "answer_summary", args.variant, ext=".md").write_text(
+            "\n".join(alines) + "\n", encoding="utf-8")
         print("\n".join(alines), flush=True)
 
 

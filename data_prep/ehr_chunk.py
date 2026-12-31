@@ -1,8 +1,8 @@
-"""把 EHRNoteQA 的出院小结按语义切块（句级累积到预设长度截断，块间保留一句重叠）。
+"""Split EHRNoteQA discharge summaries into sentence-based chunks.
 
-用法：
-    python scripts/ehrnoteqa_chunk.py --max-chars 800 --limit 0 \
-        --out caches/ehrnoteqa/chunks_800.json
+Chunks are formed by accumulating sentences up to a character limit with
+optional overlap of the last sentences.  The output JSON keeps question and
+choice metadata together with chunk IDs and texts.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def split_sent(t: str) -> list[str]:
 
 
 def chunk_text(text: str, max_chars: int, overlap_sent: int = 1) -> list[str]:
-    """句级累积，超过 max_chars 就截断；下一块带上上一块最后 overlap_sent 句。"""
+    """Accumulate sentences up to max_chars and overlap the last sentences."""
     sents = split_sent(text)
     out, cur, cur_len = [], [], 0
     for s in sents:

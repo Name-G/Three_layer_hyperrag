@@ -1,8 +1,8 @@
-"""在 EHRNoteQA 的章节块上建超图（复用 Hyper-RAG 抽取 prompt 与合并逻辑）。
+"""Extract and merge a hypergraph from EHR discharge-summary chunks.
 
-用法：
-    python scripts/ehrnoteqa_build_graph.py --num-notes 3 --limit 50 \
-        --workers 2 --no-gleaning --no-summary
+The script runs structured entity/hyperedge extraction on each chunk, merges
+the records and writes raw extraction logs, chunks, the selected subset and
+graph.json into the chosen cache directory.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=str(EHR_CACHE / "sections.json"))
     ap.add_argument("--num-notes", type=int, default=3)
-    ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--limit", type=int, default=0, help="0 = all matching questions")
     ap.add_argument("--chunk-limit", type=int, default=0, help="调试用：只跑前 N 个块")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--no-gleaning", action="store_true")
@@ -48,7 +48,9 @@ def main() -> None:
     raw_path = out_dir / "raw.jsonl"
 
     data = json.loads(resolve(args.data).read_text(encoding="utf-8"))
-    picked = [q for q in data if q["num_notes"] == args.num_notes][: args.limit]
+    picked = [q for q in data if q["num_notes"] == args.num_notes]
+    if args.limit:
+        picked = picked[: args.limit]
     chunks: dict[str, str] = {}
     for q in picked:
         for cid, c in q["chunks"].items():

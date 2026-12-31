@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import OUTPUT_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, dataset_dir, output_file, dataset_slug  # noqa: E402
 
 
 def mean(xs):
@@ -46,18 +47,26 @@ def pearson(x, y):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--timing", default=str(OUTPUT_ROOT / "three_layer" / "newq_efficiency" / "timing.json"))
-    ap.add_argument("--contexts", default=str(OUTPUT_ROOT / "three_layer" / "newq_efficiency" / "contexts.json"))
-    ap.add_argument("--answers", required=True, help="answers_new_*.json for dense/graph_layered/hyper_layered")
-    ap.add_argument("--scorer-answers-dir", default="", help="path-scorer result dir (contains scorer_khnn / scorer_dde)")
-    ap.add_argument("--methods", default="dense,graph_layered,hyper_layered,hyper_layered_khnn,hyper_layered_dde")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--timing", default="", help="Timing JSON; default uses dataset identity")
+    ap.add_argument("--contexts", default="", help="Contexts JSON; default uses dataset identity")
+    ap.add_argument("--answers", required=True, help="Answers JSON for dense/graph_layered/hyper_layered")
+    ap.add_argument("--scorer-answers", default="", help="Answers JSON for hyper_layered_dde; default uses dataset identity")
+    ap.add_argument("--methods", default="dense,graph_layered,hyper_layered,hyper_layered_dde")
     ap.add_argument("--labels", default="")
-    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--out-dir", default="", help="Output directory; default uses dataset identity")
+    add_dataset_args(ap)
     args = ap.parse_args()
 
-    out_dir = resolve(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
-    timing = json.loads(resolve(args.timing).read_text(encoding="utf-8"))["methods"]
+    three_root = OUTPUT_ROOT / "three_layer"
+    timing_path = resolve(args.timing) if args.timing else output_file(three_root, args, "timing")
+    contexts_path = resolve(args.contexts) if args.contexts else output_file(three_root, args, "contexts")
+    scorer_answers_path = resolve(args.scorer_answers) if args.scorer_answers else output_file(
+        three_root, args, "answers", "qwen3.8_27b_dde")
+    out_dir = resolve(args.out_dir) if args.out_dir else dataset_dir(three_root, args) / "efficiency"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slug = dataset_slug(args)
+    timing = json.loads(timing_path.read_text(encoding="utf-8"))["methods"]
     new_answers = json.loads(resolve(args.answers).read_text(encoding="utf-8"))
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
     labels = {}
@@ -69,7 +78,6 @@ def main():
         "dense": "Dense",
         "graph_layered": "Graph layered",
         "hyper_layered": "Hypergraph layered",
-        "hyper_layered_khnn": "Hyper layered + K-HNN",
         "hyper_layered_dde": "Hyper layered + DDE",
     }
 
@@ -81,12 +89,10 @@ def main():
     def get_answer(method, qid):
         if method in new_answers.get(qid, {}):
             return new_answers[qid][method]
-        if method.startswith("hyper_layered_") and args.scorer_answers_dir:
-            var = method.split("hyper_layered_", 1)[1]
-            if var not in scorer_cache:
-                p = resolve(args.scorer_answers_dir) / f"scorer_{var}" / "answers_new_qwen3.8_27b.json"
-                scorer_cache[var] = json.loads(Path(p).read_text(encoding="utf-8"))
-            return scorer_cache[var].get(qid, {}).get("hyper_layered")
+        if method == "hyper_layered_dde":
+            if not scorer_cache:
+                scorer_cache["dde"] = json.loads(scorer_answers_path.read_text(encoding="utf-8"))
+            return scorer_cache["dde"].get(qid, {}).get("hyper_layered")
         raise KeyError(f"no answers for {method} {qid}")
 
     rows = []
@@ -114,10 +120,10 @@ def main():
             })
 
     # write per-question
-    with (out_dir / "per_question.csv").open("w", encoding="utf-8", newline="") as fh:
+    with (out_dir / f"per_question_{slug}.csv").open("w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         w.writeheader(); w.writerows(rows)
-    (out_dir / "per_question.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out_dir / f"per_question_{slug}.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
 
     # summary
     summary = []
@@ -145,20 +151,21 @@ def main():
             "median_answer_tokens": round(statistics.median(ans), 1),
             "mean_ctx_chars": round(mean([r["ctx_chars"] for r in rs]), 0),
         })
-    with (out_dir / "summary.csv").open("w", encoding="utf-8", newline="") as fh:
+    with (out_dir / f"summary_{slug}.csv").open("w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(summary[0].keys()))
         w.writeheader(); w.writerows(summary)
-    (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
-    lines = ["# 32题效率实验汇总（第二种预算）", "",
-             "检索时间不含索引加载、关键词 LLM 抽取、答案生成；答案长度按 tiktoken cl100k_base 计。", "",
-             "| 方法 | n | ACC | correct/partial/wrong | mean point_cov | mean 检索(s) | median 检索(s) | mean 答案 token | mean ctx chars |",
+    (out_dir / f"summary_{slug}.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+    lines = [f"# Efficiency summary ({slug})", "",
+             "Retrieval time excludes index loading, keyword LLM extraction and answer generation; "
+             "answer length uses tiktoken cl100k_base.", "",
+             "| method | n | ACC | correct/partial/wrong | mean point_cov | mean retrieval(s) | median retrieval(s) | mean answer tokens | mean ctx chars |",
              "|---|---:|---:|---|---:|---:|---:|---:|---:|"]
     for r in summary:
         lines.append(f"| {r['label']} | {r['n']} | {r['accuracy']:.3f} | "
                      f"{r['correct']}/{r['partial']}/{r['wrong']} | {r['mean_point_coverage']:.3f} | "
                      f"{r['mean_retrieval_s']:.4f} | {r['median_retrieval_s']:.4f} | "
                      f"{r['mean_answer_tokens']:.0f} | {r['mean_ctx_chars']:.0f} |")
-    (out_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out_dir / f"summary_{slug}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
     # regression stats per method for 3 metric pairs
@@ -178,7 +185,7 @@ def main():
             "retrieval_time_vs_score": {"r": r2, "p": p2},
             "retrieval_time_vs_answer_len": {"r": r3, "p": p3},
         }
-    (out_dir / "regressions.json").write_text(json.dumps(reg, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out_dir / f"regressions_{slug}.json").write_text(json.dumps(reg, ensure_ascii=False, indent=1), encoding="utf-8")
 
     # plotting
     import matplotlib
@@ -240,7 +247,7 @@ def main():
         ax.legend(loc="lower right", fontsize=8, frameon=True, framealpha=0.9)
         fig.tight_layout()
         for ext in ("png", "pdf"):
-            fig.savefig(out_dir / f"{fname}.{ext}")
+            fig.savefig(out_dir / f"{fname}_{slug}.{ext}")
         plt.close(fig)
 
     make_plot("answer_tokens", "point_coverage", "Answer Length (Tokens)",

@@ -1,7 +1,7 @@
-"""Re-judge an existing answers JSON with a different judge model.
+"""Re-judge an existing answers file with a different judge model.
 
-Keeps the original answers untouched and writes a new answers/summary JSON pair.
-Copied from the earlier 106_7b_self_judge.py logic and updated to project paths.
+Original answers are preserved; the script writes a new answers JSON and
+summary JSON.  The judge returns per-point coverage and a verdict per answer.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
 
 from openai import AsyncOpenAI  # noqa: E402
 from config import LLM_BASE_URL, LLM_MODEL, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, validate_dataset_size  # noqa: E402
 from three_layer import retrieve as nq  # noqa: E402
 from three_layer import answer_judge as am  # noqa: E402
 
@@ -29,10 +30,12 @@ async def main():
     ap.add_argument("--out-answers", required=True)
     ap.add_argument("--out-summary", required=True)
     ap.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
-    ap.add_argument("--model", default="qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf")
+    ap.add_argument("--model", default=LLM_MODEL)
+    ap.add_argument("--questions", default="", help="Question JSON file override")
     ap.add_argument("--modes", default=",".join(nq.MODES))
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--no-disable-thinking", action="store_true")
+    add_dataset_args(ap)
     args = ap.parse_args()
 
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
@@ -41,7 +44,9 @@ async def main():
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     src = json.loads(src_path.read_text(encoding="utf-8"))
     dst = json.loads(dst_path.read_text(encoding="utf-8")) if dst_path.exists() else {}
-    questions = {q["id"]: q for q in nq.load_new_questions()}
+    question_list = nq.load_new_questions(args.questions or None)
+    validate_dataset_size(args, len(question_list), "questions")
+    questions = {q["id"]: q for q in question_list}
 
     for qid in questions:
         for m in modes:

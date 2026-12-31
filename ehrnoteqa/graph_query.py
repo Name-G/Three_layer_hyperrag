@@ -1,12 +1,10 @@
-"""EHR200 普通图消融：严格调用 HyperRAG 原版 operate.graph_query。
+"""Graph-query baseline retrieval for EHRNoteQA.
 
-使用同一份 per-patient 图（全超图存储），由 graph_query 自己：
-  - 只用 high_level_keywords 查 relationships_vdb；
-  - 只保留 len(id_set)==2 的二元边；
-  - 按 (rank=2, weight) 排序并按 QueryParam token 限额截断；
-  - 只从选中二元边展开实体 / source。
-关键词使用已缓存的关键词，通过伪造 llm_model_func 提供，不调用真实 LLM；
-only_need_context=True 时 graph_query 只做检索并返回上下文字符串。
+The same per-patient hypergraph storage is queried with the graph query mode:
+only high-level keywords query the relationship index, only binary edges are
+kept, edges are ordered by rank and weight, and edge, entity and source limits
+are applied by the query parameters.  Cached keywords are supplied to the
+query routine without calling an external LLM.
 """
 from __future__ import annotations
 
@@ -29,6 +27,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import EHR_CACHE, OUTPUT_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 from hyperrag.base import QueryParam  # noqa: E402
 from hyperrag.operate import graph_query  # noqa: E402
 from graph_build.build_hypergraph import build_graph  # noqa: E402
@@ -99,19 +98,21 @@ def parse_context(ctx: str):
 
 
 async def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--subset", default=str(EHR_CACHE / "subset_200.json"))
-    ap.add_argument("--raw", default=str(EHR_CACHE / "raw_200.jsonl"))
-    ap.add_argument("--keywords", default=str(EHR_CACHE / "keywords_200.json"))
-    ap.add_argument("--out", default=str(OUTPUT_ROOT / "ehrnoteqa" / "ret200_hyperrag_graph_query.json"))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--subset", default=str(EHR_CACHE / "subset.json"))
+    ap.add_argument("--raw", default=str(EHR_CACHE / "raw.jsonl"))
+    ap.add_argument("--keywords", default=str(EHR_CACHE / "keywords.json"))
+    ap.add_argument("--out", default="", help="Output JSON path (default includes dataset identity)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--emb-batch", type=int, default=16)
+    add_dataset_args(ap)
     args = ap.parse_args()
 
     from common.embedder import Embedder
 
     qs = json.loads((ROOT / args.subset).read_text(encoding="utf-8"))
+    validate_dataset_size(args, len(qs), "questions")
     ids = [q["id"] for q in qs]
     if args.limit:
         ids = ids[: args.limit]
@@ -211,7 +212,7 @@ async def main():
             print(f"  [{qi}/{len(ids)}] {qid} ctx={len(ctx)} ent={len(st['entities'])} "
                   f"edge={len(st['hyperedges'])} src={len(st['text_units'])}", flush=True)
 
-    p = resolve(args.out)
+    p = resolve(args.out) if args.out else output_file(OUTPUT_ROOT / "ehrnoteqa", args, "ret_hyperrag_graph_query")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     p.with_suffix(".stats.json").write_text(json.dumps(stats, ensure_ascii=False, indent=1), encoding="utf-8")

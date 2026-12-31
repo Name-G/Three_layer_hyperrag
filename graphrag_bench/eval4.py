@@ -1,13 +1,8 @@
-"""GraphRAG-Bench 四项指标：Context Relevance、Evidence Recall、ROUGE-L、Answer Correctness。
+"""Evaluate deliveries with Context Relevance, Evidence Recall, ROUGE-L and Answer Correctness.
 
-- CR / ER：直接复用 bench_eval_local.py 里逐字照抄官方的实现；
-- ROUGE-L：调用官方 Evaluation/metrics/rouge.py；
-- Answer Correctness：调用官方 prompt 与公式
-  （0.75×事实性 F1 + 0.25×语义相似度，金标语句按题缓存，跨框架复用）。
-
-用法：
-    python scripts/bench_eval4.py --data outputs/bench_dense_sub200.gen.json \
-        --out outputs/bench_eval4_dense_sub200.txt --metrics cr,er,rouge,ac --workers 2
+Context Relevance and Evidence Recall use the local metric implementation;
+ROUGE-L and Answer Correctness use the bundled metric modules under
+``Evaluation/metrics``.
 """
 from __future__ import annotations
 
@@ -28,6 +23,7 @@ if str(ROOT) not in sys.path:
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from config import OUTPUT_ROOT, LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 
 from graphrag_bench.eval_local import (Judge, context_relevance, evidence_recall,  # noqa: E402
                                        parse_json_loose)
@@ -39,8 +35,7 @@ from Evaluation.metrics.faithfulness import compute_faithfulness_score  # noqa: 
 
 
 def _patch_faithfulness_statements() -> None:
-    """官方 `_generate_statements` 只接受 JSON **列表**；本地模型常返回
-    {"statements": [...]}，会被判成空列表，导致 FS 恒为 nan。这里只放宽解析。"""
+    """Accept JSON list or object-wrapped statements when parsing faithfulness output."""
     import Evaluation.metrics.faithfulness as _faith
     from Evaluation.metrics.faithfulness import STATEMENT_GENERATOR_PROMPT as _P
 
@@ -63,12 +58,7 @@ def _patch_faithfulness_statements() -> None:
 
 
 def _last_json_array(text: str):
-    """取文本里**最后一个**完整 JSON 数组。
-
-    本地 27B 判忠实度时会先写一大段口语化分析，最后才输出 JSON 数组；官方解析器
-    `re.search(r"\\{[\\s\\S]*\\}")` 抓的是第一个 `{}`，于是在这段前言上失败 → 判定条目 0
-    → FS 记 nan。这里按括号配对找出所有候选数组，从后往前取第一个能解析的。
-    """
+    """Return the last complete JSON array in the text using bracket matching."""
     cands, depth, start, in_str, esc = [], 0, None, False, False
     for i, ch in enumerate(text):
         if in_str:
@@ -102,14 +92,7 @@ def _last_json_array(text: str):
 
 
 def _json_items(text: str):
-    """从判分输出里抠出条目列表。
-
-    本地 27B 的三种常见形态都要能吃下：
-      1) 纯 JSON 数组（最好）；
-      2) 先一段口语分析，最后才给数组（取最后一个数组）；
-      3) **一行一个 JSON 对象、不包数组**（NDJSON，这里最常见，也是最坑的一种：
-         官方正则抓第一个 `{}` 只能拿到第一条）。
-    """
+    """Extract a list of items from JSON arrays, appended analysis, or NDJSON output."""
     arr = _last_json_array(text)
     if isinstance(arr, list) and any(isinstance(x, dict) for x in arr):
         return arr
@@ -144,9 +127,7 @@ def _json_items(text: str):
 
 
 def _stmt_batches(stmts: list[str], limit: int = 4800) -> list[list[str]]:
-    """官方把陈述列表硬切到 [:5000] 字符，长列表会被切在数组中间 → prompt 本身是坏 JSON，
-    模型于是返回垃圾。这里按字符预算切成若干批，逐批判定再合并（口径不变：仍算"被支持
-    的陈述占比"，只是不再丢弃尾部）。"""
+    """Split statements into character-budgeted batches without cutting JSON mid-array."""
     out, cur = [], []
     for s in stmts:
         cand = cur + [s]
@@ -161,8 +142,7 @@ def _stmt_batches(stmts: list[str], limit: int = 4800) -> list[list[str]]:
 
 
 def _patch_faithfulness_verdicts() -> None:
-    """官方 `_evaluate_statements` 的失败模式：输出被 2k 上限截断，或前言干扰解析。
-    这里保持同一 prompt、同一字段校验，只做三件事：按预算分批、放大输出上限、从后往前取数组。"""
+    """Evaluate statements in batches with a larger output limit and tolerant parsing."""
     import Evaluation.metrics.faithfulness as _faith
     from Evaluation.metrics.faithfulness import (FAITHFULNESS_EVALUATION_PROMPT as _P,
                                                 FAITHFULNESS_EXAMPLES as _EX,
@@ -194,7 +174,7 @@ _patch_faithfulness_verdicts()
 
 
 class _LangChainLLM:
-    """把本地 Judge 适配成官方指标要求的 langchain 接口（只需要 ainvoke）。"""
+    """Adapter exposing the local judge model through an ainvoke-style interface."""
 
     def __init__(self, judge):
         self.judge = judge
@@ -267,7 +247,7 @@ def cosine01(a, b) -> float:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default="", help="Output path (default includes dataset identity)")
     ap.add_argument("--metrics", default="cr,er,rouge,ac")
     ap.add_argument("--base-url", default=LLM_BASE_URL)
     ap.add_argument("--model", default=LLM_MODEL)
@@ -280,14 +260,18 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--ids-file", default=None,
-                    help="只评这些题号（用于把 509 题结果截到同一批 200 题）")
+                    help="Only evaluate these question IDs")
     ap.add_argument("--gt-cache", default=str(OUTPUT_ROOT / "ac_gt_statements.json"))
     ap.add_argument("--device", default=None)
-    ap.add_argument("--fresh", action="store_true", help="丢弃已有的逐题增量结果，从头评")
+    ap.add_argument("--fresh", action="store_true", help="Discard existing per-question partial results")
+    add_dataset_args(ap)
     args = ap.parse_args()
     want = {m.strip() for m in args.metrics.split(",") if m.strip()}
 
     items = json.loads(resolve(args.data).read_text(encoding="utf-8"))
+    validate_dataset_size(args, len(items), "records in data file")
+    default_out = output_file(OUTPUT_ROOT / "graphrag_bench", args, "eval4", ext=".txt")
+    args.out = str(resolve(args.out) if args.out else default_out)
     if args.ids_file:
         want = [x["id"] for x in json.loads(resolve(args.ids_file).read_text(encoding="utf-8"))]
         order = {qid: i for i, qid in enumerate(want)}

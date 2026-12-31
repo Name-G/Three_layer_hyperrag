@@ -1,12 +1,8 @@
-"""EHR200 消融用辅助指标（确定性，无 LLM）。
+"""Deterministic auxiliary metrics for EHRNoteQA ablation deliveries.
 
-对象：
-  - full:       ret200_hyperrag_builder_mlp_budget.json     (超图 + MLP + 14k budget)
-  - no_mlp:     ret200_hyperrag_builder_budget.json         (超图 + arity + 14k budget)
-  - graph_mlp:  ret200_hyperrag_graph_query_mlp_budget.json (普通图 + MLP + 14k budget)
-
-指标：C-ERec（金标实体覆盖）、上下文词召回、KMR、KP coverage、交付组成、
-关系单元平均/最大 arity、每单元金标实体覆盖。
+Metrics include gold-entity coverage, context word recall, KMR, key-point
+coverage, delivery composition, mean/max hyperedge arity and source character
+share.  No LLM is called.
 """
 from __future__ import annotations
 
@@ -21,6 +17,7 @@ import sys
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from config import EHR_CACHE, OUTPUT_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 
 STOP = {"the", "and", "for", "with", "from", "that", "this", "were", "was", "are",
         "have", "has", "had", "can", "may", "should", "would", "not", "but", "also",
@@ -52,15 +49,22 @@ def ctx_text(rec: dict) -> str:
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--subset", default=str(EHR_CACHE / "subset_200.json"))
-    ap.add_argument("--graphfile", default=str(EHR_CACHE / "graph_200p.json"))
-    ap.add_argument("--full", default=str(OUTPUT_ROOT / "ehrnoteqa" / "ret200_hyperrag_path_khnn.json"))
-    ap.add_argument("--full-dde", default="")
-    ap.add_argument("--no-mlp", default=str(OUTPUT_ROOT / "ehrnoteqa" / "ret200_hyperrag_builder_arity_token.json"))
-    ap.add_argument("--graph-mlp", default=str(OUTPUT_ROOT / "ehrnoteqa" / "ret200_hyperrag_graph_path_mlp_dde.json"))
-    ap.add_argument("--out", default=str(OUTPUT_ROOT / "ehrnoteqa" / "ablation_metrics"))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--subset", default=str(EHR_CACHE / "subset.json"))
+    ap.add_argument("--graphfile", default=str(EHR_CACHE / "graph.json"))
+    ap.add_argument("--full", default="", help="Full path-scorer delivery (default uses dataset identity)")
+    ap.add_argument("--no-mlp", default="", help="No-scorer delivery (default uses dataset identity)")
+    ap.add_argument("--graph-mlp", default="", help="Graph baseline + path scorer delivery")
+    ap.add_argument("--out", default="", help="Output JSON path (default uses dataset identity)")
+    add_dataset_args(ap)
     args = ap.parse_args()
+    out_root = OUTPUT_ROOT / "ehrnoteqa"
+    if not args.full:
+        args.full = str(output_file(out_root, args, "ret_hyperrag_path", "mlp_dde"))
+    if not args.no_mlp:
+        args.no_mlp = str(output_file(out_root, args, "ret_hyperrag_builder_arity_token"))
+    if not args.graph_mlp:
+        args.graph_mlp = str(output_file(out_root, args, "ret_hyperrag_graph_path", "mlp_dde"))
 
     G = json.loads(resolve(args.graphfile).read_text(encoding="utf-8"))
     V = list(G["vertices"])
@@ -81,10 +85,11 @@ def main():
             out.add(v); used.append(sp)
         return out
 
-    qs = {q["id"]: q for q in json.loads(resolve(args.subset).read_text(encoding="utf-8"))}
+    qlist = json.loads(resolve(args.subset).read_text(encoding="utf-8"))
+    validate_dataset_size(args, len(qlist), "questions")
+    qs = {q["id"]: q for q in qlist}
     sources = {
         "full": args.full,
-        "full_dde": args.full_dde,
         "no_mlp": args.no_mlp,
         "graph_mlp": args.graph_mlp,
     }
@@ -151,17 +156,14 @@ def main():
         report[name]["kmr_word"] = 1.0 - report[name]["c_wrec"]
 
     out = {"n": len(ids), "systems": {k: str(v) for k, v in sources.items()}, "report": report}
-    out_base = Path(args.out)
-    if not out_base.is_absolute():
-        out_base = ROOT / out_base
-    out_base.parent.mkdir(parents=True, exist_ok=True)
-    p = Path(str(out_base) + ".json")
+    p = resolve(args.out) if args.out else output_file(out_root, args, "ablation_metrics")
+    p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    lines = ["# EHR200 消融辅助指标（确定性，无 LLM）", "",
-             f"题数：{len(ids)}", "",
-             "| 方法 | C-ERec | C-WRec | KMR(ent) | KP cov | avg arity | max arity | 每单元金标实体 | source 数 | 实体数 | 边数 | ctx_chars | source 字符占比 |",
+    lines = [f"# EHRNoteQA ablation metrics ({args.dataset_name}_{args.dataset_size})", "",
+             f"n = {len(ids)}", "",
+             "| method | C-ERec | C-WRec | KMR(ent) | KP cov | avg arity | max arity | gold entities/unit | sources | entities | edges | ctx_chars | source char share |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
-    label = {"full": "路径版超图 + K-HNN", "full_dde": "路径版超图 + MLP(DDE)", "no_mlp": "超图 + arity（无打分器）", "graph_mlp": "普通图 graph_query + 路径版 DDE"}
+    label = {"full": "Path hypergraph + DDE", "no_mlp": "Hypergraph + arity (no scorer)", "graph_mlp": "Graph query + path DDE"}
     for name in names:
         r = report[name]
         lines.append(f"| {label.get(name, name)} | {r['c_erec']:.3f} | {r['c_wrec']:.3f} | "
@@ -169,7 +171,7 @@ def main():
                      f"{r['arity_max']:.2f} | {r['unit_ge_mean']:.3f} | {r['n_src']:.1f} | "
                      f"{r['n_ent']:.1f} | {r['n_edge']:.1f} | {int(r['ctx_chars'])} | "
                      f"{r['src_char_share']:.3f} |")
-    Path(str(out_base) + ".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    p.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
 

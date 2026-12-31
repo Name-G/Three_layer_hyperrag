@@ -1,25 +1,26 @@
-"""GraphRAG-Bench 检索层指标（Context Relevance / Evidence Recall）的本地版。
+"""Local evaluation of retrieval-level metrics: Context Relevance and Evidence Recall.
 
-官方 `Evaluation/retrieval_eval.py` 依赖 langchain / ragas / langchain_openai，
-本环境没有；这里**逐字照抄两个 metric 的 prompt 和打分规则**，只把 LLM 调用换成
-本地 OpenAI 兼容接口（默认 127.0.0.1:8081）。
-
-- Context Relevance：同一 prompt 独立问两次，取值 0/1/2，除以 2 后取平均；
-- Evidence Recall：让 LLM 逐条判断金标证据能否由 context 支撑，返回 attributed 均值。
-
-用法：
-    python scripts/bench_eval_local.py --data outputs/bench_bm25_medical_cr20.json \
-        --out outputs/bench_eval_bm25_medical_cr20.json
+Context Relevance asks the judge model twice and averages scores 0/1/2 divided
+by two.  Evidence Recall asks whether each gold evidence sentence is supported
+by the delivered context and averages the attributed indicator.  LLM calls use
+the configured OpenAI-compatible endpoint.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import re
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from config import OUTPUT_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 
 CONTEXT_RELEVANCE_PROMPT = """### Instructions
 You are a world class expert designed to evaluate the relevance score of a Context in order to answer the Question.
@@ -115,7 +116,7 @@ class Judge:
 
 
 def parse_json_loose(s: str):
-    """先直接 loads，再从文本里抠第一个 {...}。"""
+    """Try direct JSON parsing, then extract the first JSON object from text."""
     try:
         return json.loads(s)
     except Exception:
@@ -169,8 +170,8 @@ def evidence_recall(judge: Judge, question: str, context: str, evidence) -> floa
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", required=True, help="bench_bm25_baseline.py 产出的 results JSON")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--data", required=True, help="Results JSON to evaluate")
+    ap.add_argument("--out", default="", help="Output JSON path (default includes dataset identity)")
     ap.add_argument("--base-url", default="http://127.0.0.1:8081/v1")
     ap.add_argument("--model", default="Qwen3.8-27B")
     ap.add_argument("--api-key", default="no-need")
@@ -179,10 +180,13 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--metrics", choices=["both", "er", "cr"], default="both",
-                    help="er=只算 Evidence Recall（每题 1 次调用，便宜 3 倍）")
+                    help="er=Evidence Recall only; cr=Context Relevance only")
+    add_dataset_args(ap)
     args = ap.parse_args()
 
-    items = json.loads(Path(args.data).read_text(encoding="utf-8"))
+    items = json.loads(resolve(args.data).read_text(encoding="utf-8"))
+    validate_dataset_size(args, len(items), "records in data file")
+    out_path = resolve(args.out) if args.out else output_file(OUTPUT_ROOT / "graphrag_bench", args, "eval_local")
     if args.limit:
         items = items[:args.limit]
     judge = Judge(args.base_url, args.model, args.api_key, args.timeout, args.max_tokens)
@@ -225,7 +229,7 @@ def main() -> None:
     emit(f"总调用 {judge.calls} 次，耗时 {time.time()-t0:.0f}s")
     emit("=" * 78)
 
-    out = Path(args.out)
+    out = out_path
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     out.with_suffix(".json").write_text(json.dumps(rows, ensure_ascii=False, indent=1),

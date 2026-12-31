@@ -1,4 +1,4 @@
-"""Shared scorer / path-enumeration helpers."""
+"""Shared path-enumeration, embedding-cache and scoring helpers."""
 from __future__ import annotations
 
 import json

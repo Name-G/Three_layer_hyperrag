@@ -1,15 +1,8 @@
-"""把 CKM_Book_GuideLines/files/guidelines 下每个文档用 Hyper-RAG 建图方法写入
-独立子数据库（CKM_database/<文档名>/，标准 HyperRAG working_dir 产物）。
+"""Build one hypergraph database per document.
 
-- 每个文档一个 HyperRAG 实例、一个 working_dir；支持断点续跑：
-  * 文档完成会写 _DONE.json，重跑跳过；
-  * LLM 调用额外落盘到 working_dir/llm_disk_cache.jsonl（按 prompt hash），
-    中途中断后重跑同一文档可直接复用已完成的抽取结果。
-- 文本提取：txt 直接读；pdf 用 PyPDF2；docx 用 docx2txt（与 FileManager 一致）。
-- 同名不同后缀（房颤.pdf / 房颤.txt）的数据库名加后缀区分。
-
-用法（用 HyperRAG 环境，在 Hyper-RAG 目录下）：
-    ~/anaconda3/envs/HyperRAG/bin/python reproduce/build_ckm_databases.py
+Each document (guideline or patient record) is stored in its own subdirectory
+with entities, hyperedges, text chunks and vector stores.  The builder supports
+resuming: completed documents and cached LLM responses are reused.
 """
 from __future__ import annotations
 

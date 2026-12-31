@@ -1,9 +1,7 @@
-"""本地嵌入模型封装。
+"""Local embedding model wrapper.
 
-走 SentenceTransformer 直接加载本地权重，不走 HTTP：8081 上的 llama-server 只
-服务对话模型，`POST /v1/embeddings` 返回 501。
-
-Qwen3-Embedding-0.6B 的 hidden_size 是 1024，任何下游向量库都必须按这个维度建。
+Loads the configured SentenceTransformer model locally (no HTTP embedding
+endpoint).  The embedding dimension must match the configured vector stores.
 """
 from __future__ import annotations
 
@@ -27,7 +25,7 @@ EMB_DIM = 1024
 
 
 class Embedder:
-    """惰性加载、带进程内缓存的句子编码器。"""
+    """Lazily loaded sentence encoder with in-process caching."""
 
     _cache: dict = {}
 
@@ -64,7 +62,7 @@ class Embedder:
                texts: Sequence[str],
                prompt_name: Optional[str] = None,
                normalize: bool = True) -> np.ndarray:
-        """编码为 [n, 1024] 的 float32 数组。"""
+        """Encode texts into a float32 array of shape [n, 1024]."""
         if isinstance(texts, str):
             texts = [texts]
         if not texts:
@@ -86,7 +84,7 @@ class Embedder:
 
     @staticmethod
     def cosine(a: np.ndarray, b: np.ndarray) -> float:
-        """两个已归一化向量的余弦相似度。"""
+        """Cosine similarity between two normalized vectors."""
         denom = float(np.linalg.norm(a) * np.linalg.norm(b))
         if denom == 0.0:
             return 0.0

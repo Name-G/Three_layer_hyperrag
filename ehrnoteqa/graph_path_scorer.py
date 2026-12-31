@@ -1,14 +1,11 @@
-"""EHR200 普通图消融：严格 graph_query 候选 + 路径枚举 + MLP(DDE)/K-HNN 打分 + 第二种交付预算。
+"""EHRNoteQA graph baseline with path scoring.
 
-流程对应方法图：
-  1. 候选来自 HyperRAG 原版两路 builder 的合并结果（ret200_hyperrag_builder.struct.json）；
-  2. 以 entity path 的 top-60 实体为种子，在候选超边上枚举 seed→e1→member→e2（≤2 跳）；
-  3. 对候选路径构造三元组，用 MLP(DDE) 或 K-HNN 打分器给边打分，路径分=路径上边分均值；
-  4. 交付：
-       - 超边最多 10 条，且 description 累计 ≤ 3200 token（HyperRAG 两路合计上限）；
-       - 实体最多 10 个；
-       - source 块累计 ≤ 3200 token（HyperRAG 两路合计上限）；
-  5. 分别输出 MLP(DDE) 与 K-HNN 两个打分器版本的 delivery。
+Pipeline:
+  1. Load candidate structures produced by the graph-query retrieval baseline.
+  2. Enumerate seed -> hyperedge -> member -> hyperedge paths (at most 2 hyperedges).
+  3. Score path triplets with the DDE path scorer; path score is the mean edge score.
+  4. Select hyperedges, entities and source chunks under per-unit caps:
+     10 hyperedges (description <= 3200 tokens), 10 entities, 3200 source tokens.
 """
 from __future__ import annotations
 
@@ -31,7 +28,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import EHR_CACHE, OUTPUT_ROOT, MODEL_ROOT, resolve  # noqa: E402
-from common.struct_features import make_features, khnn_local_features  # noqa: E402
+from common.struct_features import make_features  # noqa: E402
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 from graph_build.build_hypergraph import build_graph  # noqa: E402
 
 SEP = "<SEP>"
@@ -124,11 +122,11 @@ def format_capped(qid, q, st, layer_notes):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--builder-struct", default=str(OUTPUT_ROOT / "ehrnoteqa" / "ret200_hyperrag_graph_query.struct.json"))
-    ap.add_argument("--subset", default=str(EHR_CACHE / "subset_200.json"))
-    ap.add_argument("--raw", default=str(EHR_CACHE / "raw_200.jsonl"))
-    ap.add_argument("--keywords", default=str(EHR_CACHE / "keywords_200.json"))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--builder-struct", default="", help="Candidate structure JSON (default uses dataset identity)")
+    ap.add_argument("--subset", default=str(EHR_CACHE / "subset.json"))
+    ap.add_argument("--raw", default=str(EHR_CACHE / "raw.jsonl"))
+    ap.add_argument("--keywords", default=str(EHR_CACHE / "keywords.json"))
     ap.add_argument("--max-entities", type=int, default=10)
     ap.add_argument("--max-hyperedges", type=int, default=10)
     ap.add_argument("--max-source-tokens", type=int, default=3200)
@@ -137,17 +135,21 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--scorer-dir", default=str(MODEL_ROOT))
     ap.add_argument("--out-dir", default=str(OUTPUT_ROOT / "ehrnoteqa"))
-    ap.add_argument("--variants", default="mlp_dde,khnn")
-    ap.add_argument("--prefix", default="ret200_hyperrag_graph_path")
+    ap.add_argument("--variants", default="mlp_dde", choices=["mlp_dde"])
     ap.add_argument("--graph-mode", action="store_true", default=True)
     ap.add_argument("--limit", type=int, default=0)
+    add_dataset_args(ap)
     args = ap.parse_args()
+    out_root_ehr = OUTPUT_ROOT / "ehrnoteqa"
+    if not args.builder_struct:
+        args.builder_struct = str(output_file(out_root_ehr, args, "ret_hyperrag_graph_query").with_suffix(".struct.json"))
 
     import tiktoken
     from common.embedder import Embedder
 
     enc = tiktoken.encoding_for_model("gpt-4o")
     qlist = json.loads((ROOT / args.subset).read_text(encoding="utf-8"))
+    validate_dataset_size(args, len(qlist), "questions")
     qs = {q["id"]: q for q in qlist}
     ids = [q["id"] for q in qlist]
     if args.limit:
@@ -210,10 +212,6 @@ def main():
             "ckpt": "model_medical_cross_sh.pt",
             "struct": "dde",
         },
-        "khnn": {
-            "ckpt": "model_medical_khnn_local_cross_sh.pt",
-            "struct": "khnn_local",
-        },
     }
     want = [v.strip() for v in args.variants.split(",") if v.strip()]
     variants = {k: all_variants[k] for k in want if k in all_variants}
@@ -254,7 +252,7 @@ def main():
             })
         cand_edges = list({e["key"]: e for e in cand_edges}.values())
         # graph_query 是单关系路，没有 entity path 的 top-60 种子；除返回实体外，
-        # 把候选二元边的端点也加入种子（与 32 题 graph 模式口径一致），否则无法覆盖
+        # Add binary-edge endpoints as seeds so all candidate edges can be covered
         # 未落在返回实体列表里的候选边。
         seed_names = [str(e.get("entity_name")) for e in st0.get("entities", [])[:60]]
         if len(seed_names) < 120:
@@ -297,7 +295,7 @@ def main():
         for ei, e in enumerate(cand_edges):
             et = ((e["keywords"] or "") + ". " + (e["description"] or "")).strip()
             edge_vec[ei] = rm[et]
-        # 公式排序用于挑 topN 候选路径（与 90/bench 一致）
+        # Formula score is used to preselect top-N candidate paths
         esim = {ei: float(edge_vec[ei] @ qv) for ei in range(len(cand_edges))}
         pscore_base = {p: float(np.mean([esim[e] for e in p])) - 0.02 * (len(p) - 1)
                        for p in paths}
@@ -338,24 +336,14 @@ def main():
             esc = defaultdict(float)
             if tri:
                 feats, edge_of = [], []
-                if v["struct"] == "khnn_local":
-                    kf = khnn_local_features(tri, topics)
-                    for h, rel, t in tri:
-                        s = kf.get((h, rel, t))
-                        if s is None:
-                            continue
-                        ei = int(rel.split("<hyperedge>")[1])
-                        feats.append(np.concatenate([qv, nm[h], edge_vec[ei], nm[t], s]))
-                        edge_of.append(ei)
-                else:
-                    dde = make_features(tri, topics, "dde")
-                    for h, rel, t in tri:
-                        if h not in dde or t not in dde:
-                            continue
-                        ei = int(rel.split("<hyperedge>")[1])
-                        feats.append(np.concatenate([qv, nm[h], edge_vec[ei], nm[t],
-                                                     dde[h], dde[t]]))
-                        edge_of.append(ei)
+                dde = make_features(tri, topics, "dde")
+                for h, rel, t in tri:
+                    if h not in dde or t not in dde:
+                        continue
+                    ei = int(rel.split("<hyperedge>")[1])
+                    feats.append(np.concatenate([qv, nm[h], edge_vec[ei], nm[t],
+                                                 dde[h], dde[t]]))
+                    edge_of.append(ei)
                 if feats:
                     X = np.stack(feats).astype(np.float32)
                     if X.shape[1] != v["dim"]:
@@ -371,7 +359,7 @@ def main():
             pscore = {p: float(np.mean([esc.get(e, 0.0) for e in p])) for p in paths}
             ranked = sorted(pscore.items(), key=lambda x: -x[1])
 
-            # 选超边：最多 10 条，description token 累计 ≤ 3200
+            # Select at most 10 hyperedges with description tokens <= 3200
             sel_edges, seen_keys = [], set()
             rel_tok = 0
             for p, _ in ranked:
@@ -392,7 +380,7 @@ def main():
             if not sel_edges:
                 sel_edges = cand_edges[: args.max_hyperedges]
 
-            # 选实体：关联路径最高分，最多 10 个
+            # Select at most 10 entities ranked by best incident path score
             ent_score = defaultdict(lambda: -1.0)
             for p, ps in pscore.items():
                 for ei in p:
@@ -424,7 +412,7 @@ def main():
                     sel_entities.append({"entity_name": n, "entity_type": "UNKNOWN",
                                          "description": ""})
 
-            # 选 source：所选超边的 source_id → chunk，再补 builder text_units，累计 ≤ 3200 token
+            # Select source chunks from selected edges first, then fill from candidate text units up to 3200 tokens
             chunk_ids = []
             for e in sel_edges:
                 for cid in edge_src.get(e["key"], []):
@@ -452,7 +440,7 @@ def main():
                         "hyperedges": sel_edges}
             ctx = format_capped(
                 qid, q, st_deliv,
-                f"HyperRAG graph_query 普通图 + 路径枚举 + {vname} 打分（patient graph）",
+                f"binary-edge graph query + path enumeration + {vname} scoring (patient graph)",
             )
             chunks = {"__ctx__": {"text": ctx, "section": f"hyperrag_path_{vname}",
                                   "note": f"hyperrag_path_{vname}"}}
@@ -474,8 +462,8 @@ def main():
     out_dir = resolve(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for vname in variants:
-        fn = f"{args.prefix}_{vname}.json"
-        p = out_dir / fn
+        p = output_file(out_dir, args, "ret_hyperrag_graph_path", vname)
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(outs[vname], ensure_ascii=False, indent=1), encoding="utf-8")
         p.with_suffix(".stats.json").write_text(
             json.dumps(stats[vname], ensure_ascii=False, indent=1), encoding="utf-8")

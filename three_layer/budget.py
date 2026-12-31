@@ -1,4 +1,4 @@
-"""Context budget formatting shared by the three-layer and EHR pipelines."""
+"""Context rendering and character-budget formatting shared by the pipelines."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -15,7 +15,7 @@ def primary_layer(layers):
     return "unknown"
 
 def prep_items(struct):
-    """把结构化检索结果转成按层标记的展示条目，保留原顺序。"""
+    """Convert structured retrieval results into layer-tagged display items."""
     layers = {k: {"texts": [], "entities": [], "hyperedges": []} for k in LAYER_ORDER}
     for t in struct.get("text_units", []):
         content = str(t.get("content", ""))
@@ -63,7 +63,7 @@ def edge_line(layer, i, e):
 
 def format_budget(struct, total_budget=14000, layer_budgets=None, layer_notes=None,
                   max_entities_per_layer=10, max_edges_per_layer=10):
-    """按总字符数/每层字符数预算生成 prompt 上下文，并返回实际进入上下文的 struct。"""
+    """Render a prompt context under total/per-layer character budgets and return included items."""
     layers = prep_items(struct)
     out_lines = []
     included = {"entities": [], "hyperedges": [], "text_units": []}

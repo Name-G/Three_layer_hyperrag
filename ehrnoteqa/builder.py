@@ -1,12 +1,13 @@
-"""EHRNoteQA 200：用 HyperRAG 原生 operate.py builder 构造交付。
+"""Build candidate structures with the two-route hypergraph retrieval builder.
 
-与 42_ehr_framework_native.py（字符预算近似）不同，这里直接调用
-`hyperrag.operate._build_entity_query_context` /
-`_build_relation_query_context` / `combine_contexts`，遵循 QueryParam 默认的两路
-token 预算：
-  entity path: relations 1600, sources 1600, entities top_k=60（不再按 token 截断）
-  relation path: relations 1600, entities 300, sources 1600
-所有图按病人独立从 raw_200.jsonl 重建，避免 graph_200p 的跨病人描述污染。
+For each question, the patient graph is rebuilt from that question's cached
+chunks.  Two retrieval routes are executed with the configured query limits:
+
+  entity route   : entities from low-level keywords -> hyperedges and sources
+  relation route : hyperedges from high-level keywords -> entities and sources
+
+The merged, deduplicated structure is saved for path scoring.  Input paths and
+the dataset identity are supplied by the user on the command line.
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import EHR_CACHE, OUTPUT_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 from hyperrag.base import QueryParam  # noqa: E402
 from hyperrag.operate import (  # noqa: E402
     _build_entity_query_context,
@@ -105,7 +107,7 @@ class SimpleChunks:
 
 
 class SimpleVDB:
-    """最小向量库：模拟 NanoVectorDB 的 cosine top_k + threshold=0.2。"""
+    """Minimal vector store with cosine top-k and a similarity threshold."""
 
     def __init__(self, items: list[dict], matrix: np.ndarray, embedder, kind: str, threshold=0.2):
         self.items = items
@@ -154,12 +156,13 @@ def encode_chunked(emb, texts, chunk=512):
 
 
 async def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--subset", default=str(EHR_CACHE / "subset_200.json"))
-    ap.add_argument("--raw", default=str(EHR_CACHE / "raw_200.jsonl"))
-    ap.add_argument("--keywords", default=str(EHR_CACHE / "keywords_200.json"))
-    ap.add_argument("--out", default=str(OUTPUT_ROOT / "ehrnoteqa" / "ret200_hyperrag_builder.json"))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--subset", default=str(EHR_CACHE / "subset.json"))
+    ap.add_argument("--raw", default=str(EHR_CACHE / "raw.jsonl"))
+    ap.add_argument("--keywords", default=str(EHR_CACHE / "keywords.json"))
+    ap.add_argument("--out", default="", help="Output JSON path (default includes dataset identity)")
     ap.add_argument("--ids-file", default="")
+    add_dataset_args(ap)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--top-k", type=int, default=0, help="0=用 QueryParam 默认 60")
@@ -169,9 +172,10 @@ async def main():
 
     from common.embedder import Embedder
 
-    qs = json.loads((ROOT / args.subset).read_text(encoding="utf-8"))
-    qs = {q["id"]: q for q in qs}
-    ids = [q["id"] for q in json.loads((ROOT / args.subset).read_text(encoding="utf-8"))]
+    qlist = json.loads((ROOT / args.subset).read_text(encoding="utf-8"))
+    validate_dataset_size(args, len(qlist), "questions")
+    qs = {q["id"]: q for q in qlist}
+    ids = [q["id"] for q in qlist]
     if args.ids_file:
         ids = [r["id"] for r in json.loads((ROOT / args.ids_file).read_text(encoding="utf-8"))]
     if args.limit:
@@ -294,7 +298,7 @@ async def main():
         print(f"  [{qi}/{len(ids)}] {qid} ctx={len(context)} ent={len(ents)} rel={len(rels)} src={len(srcs)}",
               flush=True)
 
-    p = resolve(args.out)
+    p = resolve(args.out) if args.out else output_file(OUTPUT_ROOT / "ehrnoteqa", args, "ret_hyperrag_builder")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"已写 {p}（{len(out)} 题）", flush=True)

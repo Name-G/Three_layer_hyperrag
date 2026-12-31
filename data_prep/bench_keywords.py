@@ -1,11 +1,6 @@
-"""为指定题号批量解析低阶/高阶关键词，写入共享缓存。
+"""Extract and cache low-level and high-level retrieval keywords.
 
-两路召回依赖这个缓存；没有关键词的题会退化成"两路都用问题文本"，等于没有两路。
-缓存只增不减，已解析的题会跳过。
-
-用法：
-    python scripts/parse_keywords.py --ids-file outputs/bench_fr_ids.json \
-        --cache outputs/ll_hl_keywords.json
+The cache is keyed by question ID and only new IDs are processed on reruns.
 """
 from __future__ import annotations
 

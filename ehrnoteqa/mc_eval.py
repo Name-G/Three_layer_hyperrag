@@ -1,12 +1,8 @@
-"""EHRNoteQA 5 选 1：直接对"已交付的块"（retrieve 输出的 JSON）做评测。
+"""Evaluate multiple-choice deliveries with strict option prompts.
 
-与 ehrnoteqa_mc.py 的区别：不自己选块，只消费 ehrnoteqa_retrieve.py 的交付文件，
-这样打分器的任何改动都能原样传导到准确率上。
-
-用法：
-    python scripts/ehrnoteqa_mc_delivery.py \
-        --delivery outputs/ehrnoteqa/ret30_hyperrel.json \
-        --out outputs/ehrnoteqa/mc_hyperrel.json
+The script consumes a delivery JSON file whose records contain chunks, question,
+choices and gold answer fields.  Prompt style ``strict`` allows the model to
+answer UNKNOWN when the delivered context is insufficient.
 """
 from __future__ import annotations
 
@@ -23,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from config import resolve  # noqa: E402
+from common.run_spec import add_dataset_args, validate_dataset_size  # noqa: E402
 
 PROMPT = """You are a clinician answering a multiple-choice question about a patient, using only the provided excerpts from the patient's discharge summaries.
 
@@ -115,10 +112,12 @@ def main() -> None:
                          "note=[note_2 | Brief Hospital Course]")
     ap.add_argument("--ids", default="", help="只跑这些题号（逗号分隔）")
     ap.add_argument("--prompt-style", choices=["plain", "strict"], default="plain",
-                    help="strict=只允许用检索内容，可答 UNKNOWN（用于压掉先验地板）")
+                    help="strict=only use retrieved context and allow UNKNOWN")
+    add_dataset_args(ap)
     args = ap.parse_args()
 
     recs = json.loads(resolve(args.delivery).read_text(encoding="utf-8"))
+    validate_dataset_size(args, len(recs), "delivery records")
     if args.ids:
         want = {x.strip() for x in args.ids.split(",") if x.strip()}
         recs = [r for r in recs if r["id"] in want]

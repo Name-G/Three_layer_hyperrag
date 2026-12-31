@@ -1,4 +1,4 @@
-"""Minimal HyperRAG prompt/LLM/parsing helpers shared by the graph builders."""
+"""Prompt loading, LLM wrapper and record parsing helpers for graph builders."""
 from __future__ import annotations
 
 import ast
@@ -20,7 +20,7 @@ _HR_PROMPT = PROJECT_ROOT / "hyperrag" / "prompt.py"
 
 def load_hyperrag_prompt() -> dict:
     if not _HR_PROMPT.exists():
-        raise SystemExit(f"missing HyperRAG prompt.py: {_HR_PROMPT}")
+        raise SystemExit(f"missing prompt.py: {_HR_PROMPT}")
     tree = ast.parse(_HR_PROMPT.read_text(encoding="utf-8"))
     for node in tree.body:
         if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Subscript):

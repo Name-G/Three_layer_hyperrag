@@ -1,7 +1,7 @@
-"""新 32 题：总上下文等预算 / 每层预算上限对照（检索覆盖 + 可选回答/judge）。
+"""Compare retrieval-budget settings on three-layer deliveries.
 
-覆盖口径复用 103 的 cue 匹配（整串 或 数字/英文术语/中文 3-gram），
-避免 LLM 改写的 guideline_facts 整串匹配全 0。
+Computes cue-based layer coverage for each configured budget setting and can
+optionally generate answers and judge scores for selected settings.
 """
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ from openai import AsyncOpenAI
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from config import OUTPUT_ROOT, LLM_BASE_URL, LLM_MODEL  # noqa: E402
+from config import OUTPUT_ROOT, LLM_BASE_URL, LLM_MODEL, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, dataset_dir, output_file, validate_dataset_size  # noqa: E402
 from three_layer import budget as bmod  # noqa: E402
 from three_layer import retrieve as nq  # noqa: E402
 from three_layer import answer_judge as am  # noqa: E402
@@ -24,8 +25,8 @@ from three_layer import coverage as covmod  # noqa: E402
 
 SETTINGS = bmod.SETTINGS
 MODES = nq.MODES
-OUT_DIR = OUTPUT_ROOT / "three_layer" / "newq_budget"
-RAW = OUTPUT_ROOT / "three_layer" / "newq_retrieval" / "raw_results_new.json"
+OUT_DIR = OUTPUT_ROOT / "three_layer" / "budget_compare"
+RAW = OUTPUT_ROOT / "three_layer" / "raw_results.json"
 
 
 def mean_report(per_question, mode):
@@ -58,7 +59,7 @@ def coverage_table(report, questions):
 
 
 def paired_report(summary, questions):
-    """同一预算设置下 layered - flat 的配对比较（hyper 与 graph 分别）。"""
+    """Compare layered and flat modes per question under each budget setting."""
     out = {}
     pairs = [("hyper", "hyper_layered", "hyper_flat"), ("graph", "graph_layered", "graph_flat")]
     for sname in SETTINGS:
@@ -92,10 +93,11 @@ def paired_report(summary, questions):
 
 
 async def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--raw", default=str(RAW))
-    ap.add_argument("--out-dir", default=str(OUT_DIR))
-    ap.add_argument("--answer-setting", default="", help="对该预算设置跑回答+judge，可逗号分隔多个")
+    ap.add_argument("--questions", default="", help="Question JSON file override")
+    ap.add_argument("--out-dir", default="", help="Output root; dataset identity subdirectory is created")
+    ap.add_argument("--answer-setting", default="", help="Comma-separated budget settings to answer and judge")
     ap.add_argument("--modes", default=",".join(MODES), help="回答/judge 的模式")
     ap.add_argument("--base-url", default=LLM_BASE_URL)
     ap.add_argument("--model", default=LLM_MODEL)
@@ -104,11 +106,15 @@ async def main():
     ap.add_argument("--judge-model", default=LLM_MODEL)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--no-disable-thinking", action="store_true")
+    add_dataset_args(ap)
     args = ap.parse_args()
 
-    out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = resolve(args.out_dir) if args.out_dir else OUTPUT_ROOT / "three_layer"
+    out_dir = dataset_dir(out_root, args); out_dir.mkdir(parents=True, exist_ok=True)
     raw = json.loads(Path(args.raw).read_text(encoding="utf-8"))
-    questions = nq.load_new_questions()
+    validate_dataset_size(args, len(raw), "questions in raw results")
+    questions = nq.load_new_questions(args.questions or None)
+    validate_dataset_size(args, len(questions), "questions")
     qmap = {q["id"]: q for q in questions}
 
     # 1) 覆盖统计
@@ -149,11 +155,11 @@ async def main():
         "per_question": summary,
         "answer_report": {},
     }
-    (out_dir / "summary_budget_new.json").write_text(
+    output_file(out_root, args, "summary_budget").write_text(
         json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
-    lines = ["# 新 32 题：总上下文等预算 / 每层预算上限对照", "",
-             "覆盖判定：整串匹配 或 数字/英文术语/中文 3-gram 线索命中；只统计实际进入 prompt 的上下文。", ""]
+    lines = [f"# Budget comparison ({args.dataset_name}_{args.dataset_size})", "",
+             "Coverage uses exact alias or digit/English-term/Chinese trigram cues on the delivered context.", ""]
     lines += coverage_table(report, questions)
     lines += ["", "配对（layered vs flat，同一问题/同一预算设置）：", "",
               "| setting | pair | P L>F/L<F/tie | G L>F/L<F/tie | U L>F/L<F/tie | joint_mean L>F/L<F/tie |",
@@ -165,7 +171,8 @@ async def main():
                          f"{p['guideline']['L>F']}/{p['guideline']['L<F']}/{p['guideline']['tie']} | "
                          f"{p['umls']['L>F']}/{p['umls']['L<F']}/{p['umls']['tie']} | "
                          f"{p['joint_mean']['L>F']}/{p['joint_mean']['L<F']}/{p['joint_mean']['tie']} |")
-    (out_dir / "summary_budget_new.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    output_file(out_root, args, "summary_budget", ext=".md").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines), flush=True)
 
     # 2) 可选回答 + judge
@@ -179,7 +186,7 @@ async def main():
         disable_thinking = not args.no_disable_thinking
 
         for sname in settings_to_run:
-            ans_path = out_dir / f"answers_new_{args.tag}_{sname}.json"
+            ans_path = output_file(out_root, args, "answers", f"{args.tag}_{sname}")
             answers = json.loads(ans_path.read_text(encoding="utf-8")) if ans_path.exists() else {}
             sem = asyncio.Semaphore(args.workers)
             todo = [(q, m) for q in questions for m in modes
@@ -245,9 +252,9 @@ async def main():
                 "tag": args.tag, "model": args.model, "judge_model": args.judge_model,
                 "modes": modes, "summary": rep,
             }
-            (out_dir / "summary_budget_new.json").write_text(
+            output_file(out_root, args, "summary_budget").write_text(
                 json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-            alines = [f"# 新 32 题回答/judge：预算设置 `{sname}`", "",
+            alines = [f"# Answer/judge summary: budget setting `{sname}`", "",
                       f"模型={args.model}，judge={args.judge_model}", "",
                       "| mode | n | ans_cov | verdicts |", "|---|---|---|---|"]
             for m in modes:
@@ -261,7 +268,7 @@ async def main():
                           for q in ans_summary if pair_lm in ans_summary[q] and pair_fm in ans_summary[q]]
                     alines.append(f"- {pair_lm} - {pair_fm}: L>F/L<F/tie = "
                                   f"{sum(x>1e-9 for x in ds)}/{sum(x<-1e-9 for x in ds)}/{sum(abs(x)<1e-9 for x in ds)}")
-            (out_dir / f"answer_summary_budget_{sname}_{args.tag}.md").write_text(
+            output_file(out_root, args, "answer_summary_budget", f"{sname}_{args.tag}", ext=".md").write_text(
                 "\n".join(alines) + "\n", encoding="utf-8")
             print("\n".join(alines), flush=True)
 

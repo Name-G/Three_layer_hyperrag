@@ -1,9 +1,10 @@
-"""EHR200 消融：HyperRAG 两路 builder 原版顺序/arity（无路径打分）+ 第二种交付预算。
+"""Build a no-scorer delivery using the original two-route candidate order.
 
-与 96_ehr_path_scorer.py 的唯一区别是“不做路径枚举/打分器”：超边直接按
-ret200_hyperrag_builder.struct.json 的原版两路顺序取前 10 条（description
-累计 ≤3200 token），实体取原版 builder 实体前 10 个，source 按所选超边
-source_id 再补 builder text_units（累计 ≤3200 token）。
+Hyperedge selection keeps the candidate order and takes the first hyperedges
+within the per-unit caps (at most 10 hyperedges, description <= 3200 tokens).
+Entities keep the candidate order (at most 10).  Source chunks are mapped from
+selected-edge source IDs and then filled from candidate text units up to the
+3200-token source cap.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import EHR_CACHE, OUTPUT_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 from graph_build.build_hypergraph import build_graph  # noqa: E402
 
 SEP = "<SEP>"
@@ -42,22 +44,26 @@ def format_capped(st, layer_notes):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--builder-struct", default=str(OUTPUT_ROOT / "ehrnoteqa" / "ret200_hyperrag_builder.struct.json"))
-    ap.add_argument("--subset", default=str(EHR_CACHE / "subset_200.json"))
-    ap.add_argument("--raw", default=str(EHR_CACHE / "raw_200.jsonl"))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--builder-struct", default="", help="Candidate structure JSON (default uses dataset identity)")
+    ap.add_argument("--subset", default=str(EHR_CACHE / "subset.json"))
+    ap.add_argument("--raw", default=str(EHR_CACHE / "raw.jsonl"))
     ap.add_argument("--max-entities", type=int, default=10)
     ap.add_argument("--max-hyperedges", type=int, default=10)
     ap.add_argument("--max-source-tokens", type=int, default=3200)
     ap.add_argument("--max-relation-tokens", type=int, default=3200)
     ap.add_argument("--out-dir", default=str(OUTPUT_ROOT / "ehrnoteqa"))
-    ap.add_argument("--prefix", default="ret200_hyperrag_builder_arity_token")
     ap.add_argument("--limit", type=int, default=0)
+    add_dataset_args(ap)
     args = ap.parse_args()
+    out_root_ehr = OUTPUT_ROOT / "ehrnoteqa"
+    if not args.builder_struct:
+        args.builder_struct = str(output_file(out_root_ehr, args, "ret_hyperrag_builder").with_suffix(".struct.json"))
 
     import tiktoken
     enc = tiktoken.encoding_for_model("gpt-4o")
     qlist = json.loads((ROOT / args.subset).read_text(encoding="utf-8"))
+    validate_dataset_size(args, len(qlist), "questions")
     qs = {q["id"]: q for q in qlist}
     ids = [q["id"] for q in qlist]
     if args.limit:
@@ -118,7 +124,7 @@ def main():
                 "weight": float(e.get("weight") or 0),
                 "key": key,
             })
-        # 原版顺序，直接取前 10 条；desc token 累计 ≤3200
+        # Keep candidate order: take up to 10 hyperedges and description tokens <= 3200
         sel_edges = []
         rel_tok = 0
         for e in cand_edges:
@@ -130,14 +136,14 @@ def main():
             sel_edges.append(e)
             rel_tok += nt
 
-        # 原版 builder 实体顺序取前 10 个
+        # Keep candidate entity order: take up to 10 entities
         sel_entities = []
         for e in st0.get("entities", []):
             if len(sel_entities) >= args.max_entities:
                 break
             sel_entities.append(dict(e))
 
-        # source：所选超边 source_id → chunk，再补 builder text_units，累计 ≤3200 token
+        # Map selected-edge source IDs to chunks, then fill from candidate text units up to 3200 tokens
         chunk_ids = []
         for e in sel_edges:
             for cid in edge_src.get(e["key"], []):
@@ -162,7 +168,7 @@ def main():
             src_tok += nt
 
         st_deliv = {"sources": source_texts, "entities": sel_entities, "hyperedges": sel_edges}
-        ctx = format_capped(st_deliv, "HyperRAG 两路合并 + 原版 arity/顺序（无打分器，patient graph）")
+        ctx = format_capped(st_deliv, "two-route merged candidates in original order (no scorer, patient graph)")
         outs.append({
             "id": qid, "patient_id": q.get("patient_id"), "question": q.get("question"),
             "choices": q.get("choices"), "answer": q.get("answer"),
@@ -180,7 +186,8 @@ def main():
 
     out_dir = resolve(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    p = out_dir / f"{args.prefix}.json"
+    p = output_file(out_dir, args, "ret_hyperrag_builder_arity_token")
+    p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(outs, ensure_ascii=False, indent=1), encoding="utf-8")
     p.with_suffix(".stats.json").write_text(
         json.dumps(stats, ensure_ascii=False, indent=1), encoding="utf-8")

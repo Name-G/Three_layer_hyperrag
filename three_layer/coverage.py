@@ -1,12 +1,17 @@
-"""重新计算新 32 题检索覆盖：guideline_facts 是 LLM 自由改写短语，直接整串匹配几乎全 0；
-这里改为“原文整串 或 关键数字/英文术语/中文 3-gram 命中”的证据覆盖，统一用于所有方法。"""
+"""Recompute cue-based retrieval coverage for three-layer deliveries.
+
+Coverage matches exact aliases or digit/English-term/Chinese trigram cues so
+that paraphrased guideline facts can still be matched consistently across
+retrieval methods.
+"""
 from __future__ import annotations
 import argparse, json, re, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from config import OUTPUT_ROOT  # noqa: E402
+from config import OUTPUT_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, dataset_dir, output_file, validate_dataset_size  # noqa: E402
 from three_layer import core as v2  # noqa: E402
 from three_layer import budget as bmod  # noqa: E402
 from three_layer import retrieve as nq  # noqa: E402
@@ -75,13 +80,18 @@ def coverage(q, struct):
     return out
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--raw", default=str(OUTPUT_ROOT / "three_layer" / "newq_retrieval" / "raw_results_new.json"))
-    ap.add_argument("--out-dir", default=str(OUTPUT_ROOT / "three_layer" / "newq_retrieval"))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--raw", default=str(OUTPUT_ROOT / "three_layer" / "raw_results.json"))
+    ap.add_argument("--questions", default="", help="Question JSON file override")
+    ap.add_argument("--out-dir", default="", help="Output root; dataset identity subdirectory is created")
+    add_dataset_args(ap)
     args = ap.parse_args()
-    out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = resolve(args.out_dir) if args.out_dir else OUTPUT_ROOT / "three_layer"
+    out_dir = dataset_dir(out_root, args); out_dir.mkdir(parents=True, exist_ok=True)
     raw = json.loads(Path(args.raw).read_text(encoding="utf-8"))
-    questions = nq.load_new_questions()
+    validate_dataset_size(args, len(raw), "questions in raw results")
+    questions = nq.load_new_questions(args.questions or None)
+    validate_dataset_size(args, len(questions), "questions")
     per = {}
     for q in questions:
         qid = q["id"]; per[qid] = {}
@@ -112,17 +122,18 @@ def main():
         rep[mode] = d
     out = {"setting": SETTING, "report": rep, "per_question": per,
            "note": "coverage uses cue matching (exact alias OR numeric/English/Chinese 3-gram cue)"}
-    (out_dir / "summary_retrieval_new_robust.json").write_text(
+    output_file(out_root, args, "summary_retrieval_robust").write_text(
         json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    lines = ["# 新 32 题检索覆盖（budget=layer_14000_p4_g6_u4）", "",
-             "覆盖判定：整串匹配 或 数字/英文术语/中文 3-gram 线索命中（用于避免 LLM 改写 guideline_facts 导致整串匹配全 0）。",
+    lines = [f"# Retrieval coverage ({args.dataset_name}_{args.dataset_size}, budget={SETTING})", "",
+             "Coverage uses exact alias matching or digit/English-term/Chinese trigram cues.",
              "", "| mode | P | G | U(applicable) | joint_full | joint_mean | ctx_chars | high_order_edges |",
              "|---|---|---|---|---|---|---|---|"]
     for mode in MODES:
         r=rep[mode]; u="NA" if r["umls"] is None else f"{r['umls']:.3f}(n={r['umls_n']})"
         lines.append(f"| {mode} | {r['patient']:.3f} | {r['guideline']:.3f} | {u} | {r['joint_full']}/{len(questions)} | "
                      f"{r['joint_mean']:.3f} | {int(r['context_chars'])} | {r['high_order_edges']} |")
-    (out_dir / "summary_retrieval_new_robust.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
+    output_file(out_root, args, "summary_retrieval_robust", ext=".md").write_text(
+        "\n".join(lines)+"\n", encoding="utf-8")
     print("\n".join(lines))
 
 if __name__ == "__main__":

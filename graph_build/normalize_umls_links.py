@@ -1,6 +1,7 @@
-"""对 92 产出的实体->UMLS 映射做规范化补查（不调用 LLM）。
+"""Normalize entity-to-UMLS links without calling an LLM.
 
-很多翻译结果本身正确，但 UMLS anchor() 对 "to"、连字符、大小写敏感造成漏匹配。
+Some translations are valid but miss anchoring due to punctuation, hyphenation
+or case differences; this script performs conservative normalization lookups.
 """
 from __future__ import annotations
 import json, re, sys

@@ -1,16 +1,15 @@
-"""最终形态的检索与交付。
+"""Retrieval and context construction for GraphRAG-Bench medical.
 
-1. 候选集：Hyper-RAG 两路召回
-     实体×低阶关键词 的前 k 个实体的一阶超边
-     ∪ 超边×高阶关键词 的前 k 条超边
-2. 路径：在候选集内部连边，种子 → e1 → 成员 → e2（≤2 跳），
-   补上与种子不连通的高阶超边（其自身边分）。
-3. 打分：S(P) = mean_{e∈P} cos(e, q) − τ·(|P|−1)
-4. 交付：路径上的块 → 关系陈述 + 句级 MMR（预算 chars）
+Pipeline:
+  1. Build candidate hyperedges from two keyword routes: low-level keywords
+     retrieve entity seeds and high-level keywords retrieve top hyperedges.
+  2. Enumerate paths inside the candidate set and rank them by the configured
+     path scorer (DDE MLP or formula baseline).
+  3. Order candidate chunks by path score, build relation statements from top
+     paths, and apply sentence-level MMR for the delivered context.
 
-用法：
-    python scripts/bench_retrieve_final.py --ids-file outputs/bench_cr_sub200_ids.json \
-        --out outputs/final_cr_sub200.json
+Dataset identity, question count and all retrieval/budget parameters are CLI
+arguments; output file names include dataset name and size.
 """
 from __future__ import annotations
 
@@ -31,6 +30,7 @@ if str(ROOT) not in sys.path:
 from config import (  # noqa: E402
     BENCH_CACHE, CACHE_ROOT, OUTPUT_ROOT, GRAPHRAG_BENCH_ROOT, resolve,
 )
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 
 GRAPH_SEP = "<SEP>"
 WORD = re.compile(r"[a-z0-9]+")
@@ -46,68 +46,56 @@ def split_sent(text: str) -> list[str]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--ids-file", default=str(OUTPUT_ROOT / "bench_cr_sub200_ids.json"))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--ids-file", default=str(OUTPUT_ROOT / "bench_cr_ids.json"))
     ap.add_argument("--subset", default="medical")
     ap.add_argument("--bench-root", default=str(GRAPHRAG_BENCH_ROOT))
-    ap.add_argument("--graph-dir", default="", help="default: caches/bench_<subset>")
+    ap.add_argument("--graph-dir", default="", help="Default: caches/bench_<subset>")
     ap.add_argument("--kw-cache", default=str(OUTPUT_ROOT / "ll_hl_keywords.json"))
     ap.add_argument("--seeds", type=int, default=10)
     ap.add_argument("--hl", type=int, default=20)
     ap.add_argument("--tau", type=float, default=0.02)
     ap.add_argument("--cross-bonus", type=float, default=0.0,
-                    help="跨块路径奖励 γ：路径两端超边的来源块不相交时加 γ。"
-                         "0=现状。多跳题需要跨块证据，但默认打分偏向块内路径")
+                    help="Bonus for two-edge paths whose source chunks do not overlap")
     ap.add_argument("--cand-chunks", type=int, default=20)
     ap.add_argument("--chunk-score", choices=["max", "ranksum"], default="max",
-                    help="块排序：max=取经过该块的最高分路径（现状）；"
-                         "ranksum=按路径排名加权求和（名次越前权重越大）")
+                    help="Chunk ordering: max=best path score; ranksum=rank-weighted sum")
     ap.add_argument("--rank-decay", choices=["harmonic", "linear"], default="harmonic",
-                    help="ranksum 的权重曲线：harmonic=1/(r+1)；linear=(K−r)/K")
+                    help="Weight curve for ranksum: harmonic=1/(r+1); linear=(K-r)/K")
     ap.add_argument("--rank-top", type=int, default=10,
-                    help="ranksum / chain 池子参与加权的链数")
+                    help="Number of top paths used for ranksum/chain candidate pool")
     ap.add_argument("--pool", choices=["auto", "chain"], default="auto",
-                    help="chain=候选块只取前 rank-top 条链触及的块（链集合当池子）；"
-                         "auto=链触及的块优先，不足再按相关性补满")
+                    help="Candidate chunk pool: chain=chunks touched by top paths; auto=fill by score")
     ap.add_argument("--budget", type=int, default=30000)
     ap.add_argument("--total-budget", type=int, default=0,
-                    help="交付总字符上限（含关系陈述）。>0 时把句子预算压到 total−关系陈述，"
-                         "保证整段上下文不超过生成手递窗口（28k）。0=保持原行为（总长约 32k，"
-                         "生成时被静默截尾）")
+                    help="Optional total character cap including relation statements; 0 disables")
     ap.add_argument("--order", choices=["rel_first", "body_first"], default="rel_first",
-                    help="交付顺序。rel_first=关系陈述在前（现状）；body_first=原文块在前、"
-                         "关系陈述在后，用来检验“生成器只读上下文头部”这一发现")
+                    help="Delivery order: relation statements first or source body first")
     ap.add_argument("--lam", type=float, default=0.7)
     ap.add_argument("--rel-paths", type=int, default=10)
     ap.add_argument("--rel-chars", type=int, default=6000)
     ap.add_argument("--rel-evidence", type=int, default=0,
-                    help="每条关系陈述后面附 k 条支撑原文句（取自该超边的块里与问题最相似的一句）。"
-                         "0=现状（只放超边概括）。用来把'结构'补成'结构+事实'")
+                    help="Number of supporting source sentences appended to each relation statement")
     ap.add_argument("--body-query", choices=["question", "kw", "question_kw"], default="question",
-                    help="句级排序用的查询向量。question=现状（只用问题原文）；kw=LL+HL 关键词；"
-                         "question_kw=问题+关键词。只影响正文句排序，不影响种子/候选/路径打分")
+                    help="Query text used for sentence-level ranking")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--edge-filter", choices=["all", "binary"], default="all",
-                    help="binary=只保留二元超边（Hyper-RAG 的 graph_query 就是这么做的："
-                         "同一份超图数据库，过滤 len(id_set)==2），用于超图 vs 普通图对照")
+                    help="binary keeps only two-member hyperedges for the graph baseline comparison")
     ap.add_argument("--alias-expand", action="store_true",
-                    help="缩写扩展种子：问题/LL 里出现 BCC 这类缩写时，用语料里抽出的全称"
-                         "（outputs/acronym_map.json）再检索一遍实体名，补充种子")
+                    help="Expand acronym seeds using an optional acronym map")
     ap.add_argument("--alias-top", type=int, default=2,
-                    help="每个缩写扩展补充几个种子实体")
+                    help="Number of seed entities added per acronym expansion")
     ap.add_argument("--no-keywords", action="store_true",
-                    help="忽略关键词缓存，两路召回都用问题原文（模拟缺缓存的题；"
-                         "509 题里有 309 题是这种状态）")
+                    help="Ignore the keyword cache and use the question text for both routes")
     ap.add_argument("--rand-seed", type=int, default=0)
-    ap.add_argument("--scorer", default="", help="训练打分器权重（配合 --rank mlp）")
-    ap.add_argument("--scorer-struct", choices=["dde", "khnn_local"], default="khnn_local")
+    ap.add_argument("--scorer", default="", help="Trained DDE scorer checkpoint used with --rank mlp")
+    ap.add_argument("--scorer-struct", choices=["dde"], default="dde")
     ap.add_argument("--scorer-topn", type=int, default=200,
-                    help="只用打分器重排公式分最高的前 N 条路径（控制特征开销）")
+                    help="Rescore the top N formula paths with the trained scorer")
     ap.add_argument("--rank", choices=["ours", "hr", "random", "mlp"], default="ours",
-                    help="hr=照 Hyper-RAG 的排序：候选超边按 (arity, weight) 降序"
-                         "（hyperrag/operate.py:1072 的 sorted(key=(rank,weight), reverse=True)，"
-                         "其中 rank=hyperedge_degree=len(e_tuple)）。其余流程不变，用于排序消融")
-    ap.add_argument("--out", required=True)
+                    help="Path ranking mode: formula, arity/weight baseline, random, or DDE MLP")
+    ap.add_argument("--out", default="", help="Output JSON path (default includes dataset identity)")
+    add_dataset_args(ap)
     args = ap.parse_args()
 
     from common.embedder import Embedder
@@ -120,7 +108,7 @@ def main() -> None:
     name2idx = {n: i for i, n in enumerate(names)}
     edges = G["hyperedges"]
     if args.edge_filter == "binary":
-        # 与 Hyper-RAG 的 graph_query 同口径：不重建图，只在同一份超图上只保留二元边
+        # Keep only two-member hyperedges on the same graph storage.
         n_all = len(edges)
         edges = [e for e in edges if len(e.get("members") or []) == 2]
         print(f"边过滤：二元超边 {len(edges)}/{n_all} 条", flush=True)
@@ -135,8 +123,9 @@ def main() -> None:
     bench_root = Path(args.bench_root)
     qs = {q["id"]: q for q in json.loads(
         (bench_root / "Datasets" / "Questions" / f"{args.subset}_questions.json").read_text())}
-    ids = [x["id"] for x in json.loads(resolve(args.ids_file).read_text(encoding="utf-8"))]
-    ids = [i for i in ids if i in qs]
+    ids_raw = [x["id"] for x in json.loads(resolve(args.ids_file).read_text(encoding="utf-8"))]
+    validate_dataset_size(args, len(ids_raw), "IDs in ids file")
+    ids = [i for i in ids_raw if i in qs]
     kws = json.loads(resolve(args.kw_cache).read_text(encoding="utf-8"))
 
     emb = Embedder(device=args.device, batch_size=32)
@@ -172,7 +161,7 @@ def main() -> None:
     if args.scorer:
         import torch
         import torch.nn as nn
-        from common.struct_features import make_features, khnn_local_features
+        from common.struct_features import make_features
 
         class _MLP(nn.Module):
             def __init__(self, din, hid=256):
@@ -264,8 +253,7 @@ def main() -> None:
         esim = edge_mat @ qv
 
         if args.rank == "hr":
-            # Hyper-RAG 的排序：超边"度"其实是 arity（hyperdb: degree_e = len(e_tuple)），
-            # 按 (arity, weight) 降序，再按条数截断。这里只换排序，候选集与交付不变。
+            # Arity/weight ordering baseline: keep candidate set and delivery unchanged.
             def _w(ei):
                 w = edges[ei].get("weight")
                 try:
@@ -333,25 +321,14 @@ def main() -> None:
             qwords = set(re.findall(r"[a-z]+", text))
             topics = link_topics(text, qwords)
             feats, edge_of = [], []
-            if args.scorer_struct == "khnn_local":
-                kf = khnn_local_features(tri, topics)
-                for h, r, t in tri:
-                    s = kf.get((h, r, t))
-                    if s is None:
-                        continue
-                    ei = int(r.split("<hyperedge>")[1])
-                    feats.append(np.concatenate([qv, nm[name2idx[h]], rm[ei],
-                                                 nm[name2idx[t]], s]))
-                    edge_of.append(ei)
-            else:
-                dde = make_features(tri, topics, "dde")
-                for h, r, t in tri:
-                    if h not in dde or t not in dde:
-                        continue
-                    ei = int(r.split("<hyperedge>")[1])
-                    feats.append(np.concatenate([qv, nm[name2idx[h]], rm[ei],
-                                                 nm[name2idx[t]], dde[h], dde[t]]))
-                    edge_of.append(ei)
+            dde = make_features(tri, topics, "dde")
+            for h, r, t in tri:
+                if h not in dde or t not in dde:
+                    continue
+                ei = int(r.split("<hyperedge>")[1])
+                feats.append(np.concatenate([qv, nm[name2idx[h]], rm[ei],
+                                             nm[name2idx[t]], dde[h], dde[t]]))
+                edge_of.append(ei)
             esc: dict[int, float] = defaultdict(float)
             if feats:
                 import torch
@@ -484,7 +461,7 @@ def main() -> None:
         if args.order == "body_first":
             ctx = (body_text + "\n\n" + rel_text) if (body_text and rel_text) else (body_text or rel_text)
         else:
-            # 与旧版逐字一致：有关系陈述时加两个标题，没有时只交付正文
+            # Add section headings when relation statements exist
             ctx = (rel_text + "\n\n" + body_text) if rel else ctx_body
 
         out.append(dict(id=qid, question=q["question"], context=ctx,
@@ -493,7 +470,7 @@ def main() -> None:
         print(f"  [{n}/{len(ids)}] {qid} 候选边 {len(cand)} 路径 {len(paths)} "
               f"块 {len(cand_chunks)} ctx {len(ctx)}", flush=True)
 
-    p = resolve(args.out)
+    p = resolve(args.out) if args.out else output_file(OUTPUT_ROOT / "graphrag_bench", args, "retrieval")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"已写 {p}（{len(out)} 题）")

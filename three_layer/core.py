@@ -1,8 +1,8 @@
-"""Shared three-layer HyperRAG retrieval primitives.
+"""Shared three-layer hypergraph retrieval primitives.
 
-Implements the layered / flat unified pools, HyperRAG two-route retrieval,
-patient -> guideline entity linking and guideline -> UMLS card selection used by
-the three-layer CKM experiments.
+Provides read-only loading of graph databases, unified layered/flat pools,
+two-route hypergraph retrieval, patient-to-guideline entity linking and UMLS
+concept-card selection.
 """
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ async def embed_texts(texts, prompt_name="document"):
     return arr.astype("float32")
 
 class DBComponents:
-    """只读加载一个 HyperRAG 子库（不写回任何原始文件）。"""
+    """Read-only loader for one hypergraph database."""
 
     def __init__(self, path: Path, layer: str):
         self.name = path.name
@@ -99,7 +99,7 @@ class DBComponents:
         self.rel_client = NanoVectorDB(EMB_DIM, storage_file=str(path / "vdb_relationships.json"))
 
 class UnifiedGraph:
-    """把若干子库的顶点/超边合并成只读内存图（同名实体合并描述/source_id，超边按集合合并）。"""
+    """Merge several sub-databases into one read-only graph by entity and hyperedge keys."""
 
     def __init__(self, comps: list[DBComponents], synthetic_vertices=None, synthetic_chunks=None):
         self.vertices = {}
@@ -217,7 +217,7 @@ class UnifiedChunks:
         return self.data.get(cid)
 
 class UnifiedVDB:
-    """跨多个子库的全局向量检索；可选加入合成 UMLS 概念卡片向量。"""
+    """Global vector search across sub-databases, optionally including UMLS card vectors."""
 
     def __init__(self, clients, kind: str, synthetic_matrix=None, synthetic_meta=None, threshold=0.2):
         self.clients = clients
@@ -379,7 +379,7 @@ async def retrieve_with_keywords(pool: UnifiedPool, entity_kw: str, relation_kw:
     return {"entities": ents, "hyperedges": edges, "text_units": texts}
 
 def match_seed_entities(keywords: list[str], pool: UnifiedPool):
-    """问题低阶关键词落到患者层图的顶点：优先精确名/别名，兜底才做长度受控的子串匹配。"""
+    """Map low-level keywords to patient-graph vertices using exact/alias matching first."""
     expanded = []
     for kw in keywords:
         expanded.append(kw)
@@ -476,7 +476,7 @@ class GuideLinker:
         return uniq_keep(linked)
 
 def build_umls_relation_adj(cards: dict):
-    """构建 UMLS 概念卡片关系邻接表（无向，含非卡片概念节点用于多跳桥接）。"""
+    """Build an undirected UMLS relation adjacency map for card expansion."""
     adj = defaultdict(set)
     noisy_rel = {"AQ", "SY", "RN"}
     noisy_rela = {"subset_includes_concept", "has_permuted_term", "permuted_term_of", "same_as"}
@@ -497,7 +497,7 @@ def select_umls_cards(guideline_struct: dict, links: dict, cards: dict, max_card
                       inferred_cui=None, priority_names=None,
                       query_vec=None, card_matrix=None, cui_to_row=None,
                       rel_adj=None, expansion_hops=2, max_names=400):
-    """指南层实体 -> CUI，沿 UMLS 关系扩展候选，再按问题向量相关性排序选卡。"""
+    """Select UMLS cards from guideline entities via CUI expansion and query similarity."""
     inferred_cui = inferred_cui or {}
     direct = set()
 
@@ -614,7 +614,7 @@ def merge_structs(parts: list[dict]):
     }
 
 def annotate_struct(struct: dict, pool: UnifiedPool):
-    """给 flat 检索结果标注来源层（实体/超边取合并图 _layers，source 块取 chunk _layer）。"""
+    """Attach source layer annotations to retrieved entities, hyperedges and text units."""
     for e in struct.get("entities", []):
         name = e.get("entity_name")
         v = pool.graph.vertices.get(name, {})

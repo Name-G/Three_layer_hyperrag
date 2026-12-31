@@ -1,27 +1,13 @@
-"""在 GraphRAG-Bench 语料上建超图，**完整照搬 Hyper-RAG 的建图链路**。
+"""Build a hypergraph and chunk store from a source corpus.
 
-与 `hyperrag/operate.py` 对齐的环节：
-  1. 分块：tiktoken cl100k，1200 token / 100 overlap，chunk_id = md5(content)；
-  2. 抽取：`PROMPTS["entity_extraction"]`（直接读原文件，示例取 examples[3]）；
-  3. **gleaning**：`entity_extract_max_gleaning = 1` —— 首次抽完后追加一次
-     `entity_continue_extraction`（带对话历史），结果拼到第一次的输出后面；
-  4. 合并：实体按大写名、超边按成员集合（sorted tuple）去重，
-     description / keywords / source_id 用 `<SEP>` 拼接，weight 相加；
-  5. **合并后摘要**：实体描述 ≥500 token、关系描述 ≥750、关系关键词 ≥100 时，
-     各调一次 `summarize_*` 把多条拼在一起的文本压成一条（阈值同 Hyper-RAG）；
-  6. 补闭包：超边成员若不在顶点表，插 UNKNOWN 占位顶点。
+Pipeline:
+  1. Split the corpus into token chunks with overlap.
+  2. Extract entities, low-level hyperedges and high-level hyperedges per chunk.
+  3. Merge records by entity name and hyperedge member set.
+  4. Optionally summarize long merged descriptions and keywords.
+  5. Write graph.json and chunks.json for retrieval.
 
-尚未对齐（会影响可比性，已记录）：
-  · 官方是"每次 upsert 增量摘要"，这里是"全部合并完后统一摘要"——
-    触发条件和 prompt 相同，但调用次数更少、顺序不同；
-  · 官方写 hyperdb 并同时建实体/超边向量库；这里只落 JSON，向量在检索阶段再算；
-  · 官方 `additional_properties` 也做摘要，这里不存这个字段。
-
-断点续跑：每完成一块就往 `raw.jsonl` 追加一行，重跑自动跳过已完成的。
-
-用法：
-    python scripts/bench_build_graph.py --subset medical --workers 2 \
-        --out-dir caches/bench_medical
+Completed chunks are appended to raw.jsonl so interrupted builds can resume.
 """
 from __future__ import annotations
 
@@ -58,7 +44,7 @@ def md5(s: str) -> str:
 
 
 def clean_name(s: str) -> str:
-    """等价于 hyperrag.utils.clean_str(name).upper()。"""
+    """Normalize an entity name: unescape, clean control characters and uppercase."""
     s = html.unescape(str(s).strip())
     s = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", s)
     s = re.sub(r"\s+", " ", s)
@@ -83,7 +69,7 @@ def uniq(seq: list[str]) -> list[str]:
 
 def build_graph(rows: list[dict], summarize=None, enc=None, log=print,
                 sum_workers: int = 4) -> dict:
-    """合并逐块抽取结果；summarize(kind, fields, fallback) 为 None 时只拼接不摘要。"""
+    """Merge chunk extraction records; when summarize is None only concatenate fields."""
     vertices: dict[str, dict] = {}
     edges: dict[frozenset, dict] = {}
 
@@ -129,7 +115,7 @@ def build_graph(rows: list[dict], summarize=None, enc=None, log=print,
                                     keywords=[e.get("keywords", "").strip()],
                                     weight=w, source_id=cid)
 
-    # ---- 合并后的摘要（阈值同官方）；多个实体/超边并发摘要
+    # ---- Post-merge summaries; entity/relation jobs run concurrently
     n_sum_e = n_sum_r = n_sum_k = 0
     if summarize is not None and enc is not None:
         jobs = []                                  # (kind, fields, fallback, setter)
@@ -183,7 +169,7 @@ def build_graph(rows: list[dict], summarize=None, enc=None, log=print,
             e["summary"] = GRAPH_SEP.join(uniq(e["descriptions"]))
             e["summary_keywords"] = GRAPH_SEP.join(uniq(e["keywords"]))
 
-    # ---- 输出（字段与 Hyper-RAG 的 graph.json 同构）
+    # ---- Output graph structure
     out_v = {}
     for name, v in vertices.items():
         out_v[name] = dict(name=name, type=v["type"], description=v["summary"],

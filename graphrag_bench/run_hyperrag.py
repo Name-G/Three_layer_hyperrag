@@ -1,16 +1,8 @@
-"""原 Hyper-RAG 官方查询流程（mode="hyper"），在 medical 语料上产出同格式 context。
+"""Run the baseline hypergraph query pipeline and write delivered contexts.
 
-图不重建：直接把 caches/bench_medical 的图（按 Hyper-RAG 原 prompt 建的）灌进
-Hyper-RAG 自己的存储（NanoVectorDB + HypergraphDB），然后调用它的 aquery。
-这样查询算法、超边邻域展开、上下文拼装全部是官方实现。
-
-依赖：必须在 HyperRAG conda 环境里跑（hyperdb 只装在那里）：
-    /home/hpkl-mai-cd/anaconda3/envs/HyperRAG/bin/python scripts/bench_run_hyperrag.py ...
-嵌入走 8082 的 HTTP 服务，LLM 走 8081。
-
-用法：
-    .../envs/HyperRAG/bin/python scripts/bench_run_hyperrag.py \
-        --ids-file outputs/bench_cr_sub200_ids.json --limit 0 --out outputs/bench_hyperrag_sub200.json
+The existing graph and chunks are loaded into the hypergraph query storage and
+queried with the configured query mode.  Dataset identity and query parameters
+are user-supplied command-line arguments.
 """
 from __future__ import annotations
 
@@ -28,9 +20,10 @@ ROOT = HERE.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from config import (  # noqa: E402
-    BENCH_CACHE, CACHE_ROOT, GRAPHRAG_BENCH_ROOT,
+    BENCH_CACHE, CACHE_ROOT, OUTPUT_ROOT, GRAPHRAG_BENCH_ROOT,
     LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, EMB_MODEL_PATH, resolve,
 )
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 
 
 async def main_async(args) -> None:
@@ -129,6 +122,7 @@ async def main_async(args) -> None:
                             .read_text(encoding="utf-8"))
         if args.ids_file:
             want = [x["id"] for x in json.loads(resolve(args.ids_file).read_text(encoding="utf-8"))]
+            validate_dataset_size(args, len(want), "IDs in ids file")
             order = {qid: i for i, qid in enumerate(want)}
             qs = sorted((q for q in qs_all if q["id"] in order), key=lambda q: order[q["id"]])
         else:
@@ -139,7 +133,7 @@ async def main_async(args) -> None:
             qs = qs[:args.limit]
         print(f"题：{len(qs)}", flush=True)
 
-        out_path = resolve(args.out)
+        out_path = resolve(args.out) if args.out else output_file(OUTPUT_ROOT / "graphrag_bench", args, "baseline_hyperrag")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         part = out_path.with_suffix(".partial.jsonl")
         done = {}
@@ -195,7 +189,8 @@ def main() -> None:
     ap.add_argument("--api-key", default=LLM_API_KEY)
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--max-tokens", type=int, default=2048)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default="", help="Output JSON path (default includes dataset identity)")
+    add_dataset_args(ap)
     args = ap.parse_args()
     asyncio.run(main_async(args))
 

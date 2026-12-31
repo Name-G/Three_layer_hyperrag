@@ -1,10 +1,9 @@
-"""按新题型设计为 8 个患者生成临床问题（不再要求 CUI / UMLS 概念名）。
+"""Generate clinical questions from patient records.
 
-题型：
-  - patient_guideline: 患者指标/诊断/风险 -> 指南分级/判断/目标/措施
-  - bridge: 医生采取某措施 -> 依据是什么（必要时由 UMLS 层提供概念桥，但不问 CUI）
-
-输出：Three_layer_database/processed/three_layer_questions_v2.json
+The script asks the configured LLM for structured questions with gold answer,
+gold points, patient evidence quotes, guideline facts and optional UMLS concept
+links.  Output count is controlled by the per-type generation options, and the
+output filename includes the user-supplied dataset identity.
 """
 from __future__ import annotations
 
@@ -21,10 +20,10 @@ from openai import AsyncOpenAI
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from config import THREE_LAYER_ROOT, LLM_BASE_URL, LLM_MODEL  # noqa: E402
+from config import OUTPUT_ROOT, THREE_LAYER_ROOT, LLM_BASE_URL, LLM_MODEL  # noqa: E402
+from common.run_spec import add_dataset_args, dataset_slug, output_file  # noqa: E402
 PAT_DIR = THREE_LAYER_ROOT / "files" / "patient" / "患者病例"
 PROCESSED = THREE_LAYER_ROOT / "processed"
-OUT = PROCESSED / "three_layer_questions_v2.json"
 
 APPROVED_P1 = [
     {
@@ -251,13 +250,19 @@ async def gen_patient(client, sem, pid, raw, n_by_type, exclude_questions=None):
 
 
 async def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=str(OUT))
-    ap.add_argument("--patients", default="patient001,patient002,patient003,patient004,patient005,patient006,patient007,patient008")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", default="", help="Output JSON path (default includes dataset identity)")
+    ap.add_argument("--patients", default="", help="Comma-separated patient IDs; empty uses all txt files")
+    ap.add_argument("--patient-guideline-per-patient", type=int, default=2)
+    ap.add_argument("--bridge-per-patient", type=int, default=2)
     ap.add_argument("--workers", type=int, default=2)
+    add_dataset_args(ap)
     args = ap.parse_args()
 
-    out_path = Path(args.out)
+    if args.out:
+        out_path = Path(args.out)
+    else:
+        out_path = PROCESSED / f"three_layer_questions_{dataset_slug(args)}.json"
     results = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
     # 确保 approved 样例存在
     if "patient001" not in results or not results["patient001"]:
@@ -267,6 +272,8 @@ async def main():
     client = AsyncOpenAI(api_key="no-need", base_url=LLM_BASE_URL, timeout=600)
     sem = asyncio.Semaphore(args.workers)
     pids = [x.strip() for x in args.patients.split(",") if x.strip()]
+    if not pids:
+        pids = sorted(p.stem for p in PAT_DIR.glob("*.txt"))
 
     async def work(pid):
         if pid in results and len(results[pid]) >= 4:
@@ -277,7 +284,8 @@ async def main():
             n_by_type = {"patient_guideline": 1, "bridge": 1}
             existing = [q["question"] for q in APPROVED_P1]
         else:
-            n_by_type = {"patient_guideline": 2, "bridge": 2}
+            n_by_type = {"patient_guideline": args.patient_guideline_per_patient,
+                         "bridge": args.bridge_per_patient}
             existing = None
         t0 = time.time()
         good = await gen_patient(client, sem, pid, raw, n_by_type, existing)

@@ -1,4 +1,14 @@
-"""新 32 题（无 CUI 问法）的三层检索：hyper/graph × layered/flat。"""
+"""Three-layer retrieval over patient, guideline and UMLS pools.
+
+Modes:
+  hyper_layered : two-route hypergraph retrieval per layer with seed linking
+  hyper_flat    : two-route hypergraph retrieval on the unified pool
+  graph_layered : binary-edge graph retrieval per layer with seed linking
+  graph_flat    : binary-edge graph retrieval on the unified pool
+
+Dataset identity and question count are user-supplied.  Output files include
+the dataset name and size in their names.
+"""
 from __future__ import annotations
 
 import argparse
@@ -17,13 +27,14 @@ import numpy as np  # noqa: E402
 from hyperrag.base import QueryParam  # noqa: E402
 from openai import AsyncOpenAI  # noqa: E402
 
-from config import OUTPUT_ROOT  # noqa: E402
+from config import OUTPUT_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, dataset_dir, output_file, validate_dataset_size  # noqa: E402
 from three_layer import core as v2  # noqa: E402
 from three_layer import budget as bmod  # noqa: E402
 from three_layer import graph_baseline as gmod  # noqa: E402
 
 NEWQ = v2.PROCESSED / "three_layer_questions_v2.json"
-OUT_DIR = OUTPUT_ROOT / "three_layer" / "newq_retrieval"
+OUT_DIR = OUTPUT_ROOT / "three_layer" / "retrieval"
 BUDGET_SETTING = "layer_14000_p4_g6_u4"
 CFG = bmod.SETTINGS[BUDGET_SETTING]
 MODES = ["hyper_layered", "hyper_flat", "graph_layered", "graph_flat"]
@@ -96,17 +107,25 @@ def mean_dict(per_question, mode):
 
 
 async def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out-dir", default=str(OUT_DIR))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out-dir", default="", help="Output root; dataset identity subdirectory is created")
     ap.add_argument("--reuse-keywords", default="")
-    ap.add_argument("--questions", default="", help="override three_layer_questions_v2.json")
+    ap.add_argument("--questions", default="", help="Question JSON file override")
     ap.add_argument("--limit", type=int, default=0, help="0=all questions")
+    ap.add_argument("--top-k", type=int, default=60)
+    ap.add_argument("--max-token-for-text-unit", type=int, default=1600)
+    ap.add_argument("--max-token-for-entity-context", type=int, default=300)
+    ap.add_argument("--max-token-for-relation-context", type=int, default=1600)
+    ap.add_argument("--max-cards", type=int, default=8)
+    add_dataset_args(ap)
     args = ap.parse_args()
-    out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = resolve(args.out_dir) if args.out_dir else OUTPUT_ROOT / "three_layer"
+    out_dir = dataset_dir(out_root, args); out_dir.mkdir(parents=True, exist_ok=True)
     questions = load_new_questions(args.questions or None)
+    validate_dataset_size(args, len(questions), "questions")
     if args.limit:
         questions = questions[: args.limit]
-    print(f"new questions={len(questions)}", flush=True)
+    print(f"questions={len(questions)}", flush=True)
     links = json.loads((v2.PROCESSED / "umls_entity_links.json").read_text(encoding="utf-8"))
     cards = json.loads((v2.PROCESSED / "umls_concept_cards.json").read_text(encoding="utf-8"))
     card_texts, card_chunks, card_vertices, card_meta = v2.make_card_texts(cards, links)
@@ -144,12 +163,15 @@ async def main():
         keywords = json.loads(Path(args.reuse_keywords).read_text(encoding="utf-8"))
     else:
         keywords = await v2.extract_keywords(client, questions)
-    (out_dir / "keywords_new.json").write_text(json.dumps(keywords, ensure_ascii=False, indent=1), encoding="utf-8")
+    output_file(out_root, args, "keywords").write_text(
+        json.dumps(keywords, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"keywords extracted in {time.time()-t0:.1f}s", flush=True)
 
     param = QueryParam(mode="hyper", only_need_context=False, return_type="json",
-                       top_k=60, max_token_for_text_unit=1600,
-                       max_token_for_entity_context=300, max_token_for_relation_context=1600)
+                       top_k=args.top_k,
+                       max_token_for_text_unit=args.max_token_for_text_unit,
+                       max_token_for_entity_context=args.max_token_for_entity_context,
+                       max_token_for_relation_context=args.max_token_for_relation_context)
     raw = {}
     for q in questions:
         qid, pid = q["id"], q["patient_id"]
@@ -175,7 +197,7 @@ async def main():
             g_h["entities"].sort(key=lambda e: 0 if e.get("entity_name") in ls else 1)
             g_h["hyperedges"].sort(key=lambda e: 0 if (ls & set(e.get("entity_set") or [])) else 1)
         umls_cuis = v2.select_umls_cards(
-            g_h, links, cards, max_cards=8, inferred_cui=linker.inferred_cui,
+            g_h, links, cards, max_cards=args.max_cards, inferred_cui=linker.inferred_cui,
             priority_names=seed + linked_guide, query_vec=q_vec,
             card_matrix=card_matrix, cui_to_row=cui_to_row, rel_adj=rel_adj)
         u_texts = [{"id": f"U{i}", "content": card_texts[c], "_layer": "umls"} for i, c in enumerate(umls_cuis)]
@@ -192,7 +214,7 @@ async def main():
         # hyper_flat
         flat_h = await v2.retrieve_with_keywords(flat_pool, ll_str, hl_str, param)
         v2.annotate_struct(flat_h, flat_pool)
-        raw[qid]["hyper_flat"] = {"structured": flat_h, "layer_notes": f"统一池: {pid} + 13 指南 + UMLS卡片"}
+        raw[qid]["hyper_flat"] = {"structured": flat_h, "layer_notes": f"unified pool: {pid} + {len(guide_comps)} guideline DBs + UMLS cards"}
 
         # graph_layered
         p_g = await gmod.retrieve_graph_mode(patient_pool, hl_str, param)
@@ -206,7 +228,7 @@ async def main():
             g_g["entities"].sort(key=lambda e: 0 if e.get("entity_name") in ls else 1)
             g_g["hyperedges"].sort(key=lambda e: 0 if (ls & set(e.get("entity_set") or [])) else 1)
         umls_g = v2.select_umls_cards(
-            g_g, links, cards, max_cards=8, inferred_cui=linker.inferred_cui,
+            g_g, links, cards, max_cards=args.max_cards, inferred_cui=linker.inferred_cui,
             priority_names=seed + linked_guide_g, query_vec=q_vec,
             card_matrix=card_matrix, cui_to_row=cui_to_row, rel_adj=rel_adj)
         gu_texts = [{"id": f"U{i}", "content": card_texts[c], "_layer": "umls"} for i, c in enumerate(umls_g)]
@@ -223,7 +245,7 @@ async def main():
         # graph_flat
         flat_g = await gmod.retrieve_graph_mode(flat_pool, hl_str, param)
         v2.annotate_struct(flat_g, flat_pool)
-        raw[qid]["graph_flat"] = {"structured": flat_g, "layer_notes": f"普通图 graph模式 统一池: {pid} + 13 指南"}
+        raw[qid]["graph_flat"] = {"structured": flat_g, "layer_notes": f"graph unified pool: {pid} + {len(guide_comps)} guideline DBs"}
 
         print(f"[retr] {qid} seed={len(seed)} linked={len(linked_guide)} umls={len(umls_cuis)} "
               f"e/h/t: hl={len(layered_h['entities'])}/{len(layered_h['hyperedges'])}/{len(layered_h['text_units'])} "
@@ -232,7 +254,8 @@ async def main():
               f"gf={len(flat_g['entities'])}/{len(flat_g['hyperedges'])}/{len(flat_g['text_units'])}",
               flush=True)
 
-    (out_dir / "raw_results_new.json").write_text(json.dumps(raw, ensure_ascii=False, indent=1), encoding="utf-8")
+    output_file(out_root, args, "raw_results").write_text(
+        json.dumps(raw, ensure_ascii=False, indent=1), encoding="utf-8")
 
     # budget-aligned coverage & contexts
     per_question = {}
@@ -253,10 +276,10 @@ async def main():
                 "n_text_units": len(inc.get("text_units", [])),
             }
     report = {mode: mean_dict(per_question, mode) for mode in MODES}
-    (out_dir / "summary_retrieval_new.json").write_text(json.dumps(
+    output_file(out_root, args, "summary_retrieval").write_text(json.dumps(
         {"setting": BUDGET_SETTING, "report": report, "per_question": per_question},
         ensure_ascii=False, indent=1), encoding="utf-8")
-    lines = [f"# 新 32 题检索覆盖（budget={BUDGET_SETTING}）", "",
+    lines = [f"# Retrieval summary ({args.dataset_name}_{args.dataset_size}, budget={BUDGET_SETTING})", "",
              "| mode | P | G | U(applicable) | joint_full | joint_mean | ctx_chars | high_order_edges |",
              "|---|---|---|---|---|---|---|---|"]
     for mode in MODES:
@@ -265,7 +288,8 @@ async def main():
         lines.append(f"| {mode} | {r['patient']:.3f} | {r['guideline']:.3f} | {u} | {r['joint_full']}/{len(questions)} | "
                      f"{r['joint_mean']:.3f} | {int(r['context_chars'])} | "
                      f"{round(sum(s['high_order_edges'] for s in per_question.values() if False) ) if False else round(sum(per_question[q][mode]['high_order_edges'] for q in per_question)/len(per_question),1)} |")
-    (out_dir / "summary_retrieval_new.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    output_file(out_root, args, "summary_retrieval", ext=".md").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines), flush=True)
     print(f"DONE in {time.time()-t0:.1f}s -> {out_dir}", flush=True)
 

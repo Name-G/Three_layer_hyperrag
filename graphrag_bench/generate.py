@@ -1,11 +1,8 @@
-"""统一生成答案：所有框架都用同一份 QA prompt、同一个本地 27B，从各自交付的 context 生成。
+"""Generate answers from delivered contexts with one shared QA prompt.
 
-这样 ROUGE-L / Answer Correctness 比较的是"检索交付的上下文"，而不是各框架自带的
-生成 prompt（LightRAG/FastGraphRAG 的生成模板不同，混用会让生成层不可比）。
-
-用法：
-    python scripts/bench_generate_answers.py \
-        --data outputs/bench_dense_sub200.json --out outputs/bench_dense_sub200.gen.json
+All compared retrieval methods use the same prompt template and model so that
+evaluation measures the delivered context rather than generation-prompt
+differences.
 """
 from __future__ import annotations
 
@@ -15,6 +12,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+import sys
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from config import OUTPUT_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, output_file, validate_dataset_size  # noqa: E402
 
 SYSTEM_PROMPT = """
 ---Role---
@@ -37,9 +41,9 @@ If the answer is unknown, respond with "I don't know".
 
 
 def load_hyperrag_prompt() -> str:
-    """从 Hyper-RAG 源码里取 rag_response（不 import，避免 hyperdb 依赖）。"""
+    """Load the response prompt template from the bundled prompt module."""
     import ast
-    p = Path(__file__).resolve().parent.parent.parent / "Hyper-RAG" / "hyperrag" / "prompt.py"
+    p = Path(__file__).resolve().parent.parent / "hyperrag" / "prompt.py"
     try:
         tree = ast.parse(p.read_text(encoding="utf-8"))
         for node in tree.body:
@@ -134,7 +138,7 @@ class LLM:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default="", help="Output JSON path (default includes dataset identity)")
     ap.add_argument("--base-url", default="http://127.0.0.1:8081/v1")
     ap.add_argument("--model", default="Qwen3.8-27B")
     ap.add_argument("--api-key", default="no-need")
@@ -148,16 +152,19 @@ def main() -> None:
     ap.add_argument("--prompt", choices=["standard", "standard_norefuse", "standard_short",
                                         "content_only", "hyperrag"],
                     default="standard",
-                    help="standard=统一 RAG prompt；standard_norefuse=同一 prompt 去掉拒答句；"
-                         "standard_short=norefuse 再限长度；content_only=只允许叙述交付内容里写明的事实"
-                         "（不限长度）；hyperrag=Hyper-RAG 原生 rag_response")
+                    help="standard=shared RAG prompt; standard_norefuse=without refusal sentence; "
+                         "standard_short=short version; content_only=use delivered facts only; "
+                         "hyperrag=use the bundled response template")
     ap.add_argument("--response-type", default="Multiple Paragraphs",
-                    help="hyperrag prompt 的长度格式参数")
+                    help="Response length/format argument for the bundled response template")
     ap.add_argument("--ctx-chars", type=int, default=28000,
-                    help="送进生成 prompt 的 context 最大字符数")
+                    help="Maximum context characters passed to the generation prompt")
+    add_dataset_args(ap)
     args = ap.parse_args()
 
-    items = json.loads(Path(args.data).read_text(encoding="utf-8"))
+    items = json.loads(resolve(args.data).read_text(encoding="utf-8"))
+    validate_dataset_size(args, len(items), "records in data file")
+    out_path = resolve(args.out) if args.out else output_file(OUTPUT_ROOT / "graphrag_bench", args, "generated")
     if args.ids_file:
         want = [x["id"] for x in json.loads(Path(args.ids_file).read_text(encoding="utf-8"))]
         order = {qid: i for i, qid in enumerate(want)}
@@ -190,7 +197,7 @@ def main() -> None:
             ans = llm.ask(prompt)
         return {**it, "generated_answer": ans}
 
-    part = Path(args.out).with_suffix(f".{args.prompt}.partial.jsonl")
+    part = out_path.with_suffix(f".{args.prompt}.partial.jsonl")
     done = {}
     if args.overwrite and part.exists():
         part.unlink()          # 统一口径重算时不沿用旧答案
@@ -221,7 +228,7 @@ def main() -> None:
             print(f"  [{i}/{len(items)}] {r['id']} 答案 {len(r.get('generated_answer',''))} 字符 "
                   f"{time.time()-t0:.0f}s", flush=True)
 
-    p = Path(args.out)
+    p = out_path
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"已写 {p}（{len(out)} 题，生成调用 {llm.calls} 次）")

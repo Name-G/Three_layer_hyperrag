@@ -1,18 +1,18 @@
-"""Efficiency benchmark for the 32 three-layer CKM questions (second budget).
+"""Measure retrieval latency and build contexts for three-layer methods.
 
 Methods:
-  dense               : chunk/card dense retrieval (Qwen3-Embedding-0.6B), one unified unit
-  graph_layered       : HyperRAG graph_query (binary edges), per layer, no scorer
-  hyper_layered       : HyperRAG two-route hypergraph retrieval, per layer, no scorer
-  hyper_layered_<s>   : hyper_layered + path scorer (e.g. khnn / dde)
+  dense             : dense chunk/card retrieval, one unified retrieval unit
+  graph_layered     : binary-edge graph retrieval per layer, no scorer
+  hyper_layered     : two-route hypergraph retrieval per layer, no scorer
+  hyper_layered_dde : hyper_layered plus path scoring with the DDE scorer
 
-All no-scorer methods use the second delivery budget:
-  per retrieval unit: sources <= 3200 tokens, hyperedges <= 10 and description <= 3200 tokens,
-  entities <= 10.  Layered methods have one unit per layer; dense is one unified unit.
+All no-scorer methods use the per-retrieval-unit caps:
+  sources <= 3200 tokens, hyperedges <= 10 and description <= 3200 tokens,
+  entities <= 10.  Layered methods have one unit per layer; dense has one
+  unified unit.
 
-Retrieval timing excludes model/index loading, keyword extraction LLM calls and answer
-generation.  It includes query embedding, graph/vector retrieval, path scoring (if any)
-and context formatting.
+Retrieval timing excludes model/index loading, keyword extraction LLM calls
+and answer generation.  Dataset identity and method caps are CLI parameters.
 """
 from __future__ import annotations
 
@@ -33,10 +33,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import OUTPUT_ROOT, MODEL_ROOT, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, dataset_dir, output_file, dataset_slug, validate_dataset_size  # noqa: E402
 from common.scoring import (  # noqa: E402
     MLP, layer_of_layers, edge_members, build_embedding_cache,
 )
-from common.struct_features import make_features, khnn_local_features  # noqa: E402,F401
+from common.struct_features import make_features  # noqa: E402,F401
 from three_layer import core as v2  # noqa: E402
 from three_layer import retrieve as nq  # noqa: E402
 from three_layer import graph_baseline as gmod  # noqa: E402
@@ -281,40 +282,46 @@ async def graph_layered_retrieve(q, kw, patient_pool, guide_pool, linker, links,
 
 
 async def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--keywords", default=str(OUTPUT_ROOT / "three_layer" / "newq_retrieval" / "keywords_new.json"))
-    ap.add_argument("--out-dir", default=str(OUTPUT_ROOT / "three_layer" / "newq_efficiency"))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--keywords", default="", help="Keyword cache JSON; default uses dataset identity")
+    ap.add_argument("--questions", default="", help="Question JSON file override")
+    ap.add_argument("--out-dir", default="", help="Output root; dataset identity subdirectory is created")
     ap.add_argument("--scorer-dir", default=str(MODEL_ROOT))
-    ap.add_argument("--scorers", default="khnn,dde", help="comma separated: khnn,dde")
-    ap.add_argument("--emb-cache", default="", help="existing path-scorer embeddings.npz")
-    ap.add_argument("--raw-results", default="", help="fallback for building embeddings cache")
+    ap.add_argument("--scorers", default="dde", help="Comma-separated scorers; only dde is supported")
+    ap.add_argument("--emb-cache", default="", help="Existing path-scorer embeddings NPZ")
+    ap.add_argument("--raw-results", default="", help="Raw-result JSON used to build embedding caches")
     ap.add_argument("--scorer-topn", type=int, default=200)
     ap.add_argument("--repeats", type=int, default=3)
-    ap.add_argument("--num-threads", type=int, default=4, help="torch CPU threads for stable timing")
+    ap.add_argument("--num-threads", type=int, default=4, help="CPU threads for stable timing")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--max-source-tokens", type=int, default=3200)
     ap.add_argument("--max-relation-tokens", type=int, default=3200)
     ap.add_argument("--max-entities", type=int, default=10)
     ap.add_argument("--max-hyperedges", type=int, default=10)
+    add_dataset_args(ap)
     args = ap.parse_args()
 
     import tiktoken
     torch.set_num_threads(args.num_threads)
     enc_tok = tiktoken.encoding_for_model("gpt-4o")
 
-    out_dir = resolve(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    questions = nq.load_new_questions()
+    out_root = resolve(args.out_dir) if args.out_dir else OUTPUT_ROOT / "three_layer"
+    out_dir = dataset_dir(out_root, args); out_dir.mkdir(parents=True, exist_ok=True)
+    slug = dataset_slug(args)
+    questions = nq.load_new_questions(args.questions or None)
+    validate_dataset_size(args, len(questions), "questions")
     if args.limit:
         questions = questions[: args.limit]
     qmap = {q["id"]: q for q in questions}
-    keywords = json.loads(resolve(args.keywords).read_text(encoding="utf-8"))
+    kw_path = resolve(args.keywords) if args.keywords else output_file(out_root, args, "keywords")
+    keywords = json.loads(kw_path.read_text(encoding="utf-8"))
+    raw_results_path = resolve(args.raw_results) if args.raw_results else output_file(out_root, args, "raw_results")
 
     links = json.loads((v2.PROCESSED / "umls_entity_links.json").read_text(encoding="utf-8"))
     cards = json.loads((v2.PROCESSED / "umls_concept_cards.json").read_text(encoding="utf-8"))
     card_texts, card_chunks, card_vertices, card_meta = v2.make_card_texts(cards, links)
     card_list = list(card_meta)
-    card_cache = out_dir / "card_matrix.npz"
+    card_cache = out_dir / f"card_matrix_{slug}.npz"
     if card_cache.exists():
         try:
             cz = np.load(card_cache, allow_pickle=True)
@@ -356,6 +363,9 @@ async def main():
 
     # Scorer loading (for hyper_layered + scorer methods)
     scorers = [s.strip() for s in args.scorers.split(",") if s.strip()]
+    bad = [x for x in scorers if x != "dde"]
+    if bad:
+        raise SystemExit(f"unsupported scorer(s) in this project: {bad}")
     scorer_objs = {}
     name_vecs = edge_vecs = None
     if scorers:
@@ -364,8 +374,8 @@ async def main():
             name_vecs = {str(n): z["name_vecs"][i] for i, n in enumerate(z["names"])}
             edge_vecs = {str(t): z["edge_vecs"][i] for i, t in enumerate(z["edge_texts"])}
             print(f"loaded emb cache: {len(name_vecs)} names / {len(edge_vecs)} edges", flush=True)
-        elif args.raw_results:
-            raw_for_emb = json.loads(resolve(args.raw_results).read_text(encoding="utf-8"))
+        elif raw_results_path.exists():
+            raw_for_emb = json.loads(raw_results_path.read_text(encoding="utf-8"))
             name_vecs, edge_vecs = build_embedding_cache(raw_for_emb, out_dir / "_emb", ps.MODES)
         else:
             raise SystemExit("--emb-cache or --raw-results is required for scorer variants")
@@ -503,10 +513,13 @@ async def main():
             },
         }
 
-    (out_dir / "contexts.json").write_text(json.dumps(contexts, ensure_ascii=False, indent=1), encoding="utf-8")
-    (out_dir / "timing.json").write_text(json.dumps({
+    output_file(out_root, args, "contexts").write_text(
+        json.dumps(contexts, ensure_ascii=False, indent=1), encoding="utf-8")
+    output_file(out_root, args, "timing").write_text(json.dumps({
         "meta": {
-            "budget": "second: per retrieval unit sources<=%d token, edges<=%d & desc<=%d token, entities<=%d"
+            "dataset_name": args.dataset_name,
+            "dataset_size": args.dataset_size,
+            "budget": "per retrieval unit: sources<=%d tokens, edges<=%d & desc<=%d tokens, entities<=%d"
                       % (args.max_source_tokens, args.max_hyperedges, args.max_relation_tokens, args.max_entities),
             "repeats": args.repeats,
             "note": "latency excludes index/model loading, keyword LLM extraction and answer generation",

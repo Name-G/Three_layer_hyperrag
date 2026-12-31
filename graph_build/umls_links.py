@@ -1,16 +1,10 @@
-"""为三层 CKM 实验构建 中文实体 -> 英文 UMLS 概念 -> CUI 的锚定表与概念卡片。
+"""Build Chinese-entity to UMLS concept links and concept cards.
 
-输入实体：患者层 8 个超图的所有实体名 + 指南层与患者层精确重名的实体。
-做法：
-  1) 过滤明显非临床/数值/噪声字符串；
-  2) 本地 LLM 批量把中文实体翻译成标准英文 UMLS 概念名（无法确定输出 null）；
-  3) 用 umls_anchor.anchor() 在 umls_en.sqlite 上做精确/包含匹配校验，保留候选；
-  4) 生成 concept card（CUI、首选名、语义类型、ATC、部分关系、MRDEF 英文定义）；
-     结果写 outputs/ckm_three_layer/umls_entity_links.json 和 umls_concept_cards.json。
-
-用法：
-  cd DynKGRAG
-  python -u experiments/hyperretriever_transfer/92_build_umls_links.py --concurrency 2
+Entities from patient and guideline graphs are filtered, translated to
+standard English concept names, anchored against a local UMLS SQLite index,
+and converted into concept cards with CUI, names, semantic types, ATC codes,
+relations and definitions.  Output files are written to the configured
+processed directory.
 """
 from __future__ import annotations
 

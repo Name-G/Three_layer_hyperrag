@@ -1,15 +1,7 @@
-"""UMLS 语义锚定层：文本/码 → CUI，CUI → 相关概念（可按关系类型和语义类型过滤）。
+"""UMLS semantic anchoring helpers.
 
-依赖 `build_umls_index.py` 生成的 `anchor_db/umls_en.sqlite`（仅英文）。
-
-两个接口：
-    anchor(text, limit=10)          → [{"cui","str","sab","tty","exact"}]
-    expand(cui, rela=None, sty=None) → [{"cui","str","rela","rel","sab","sty"}]
-
-命令行：
-    python scripts/umls_anchor.py anchor "type 2 diabetes mellitus"
-    python scripts/umls_anchor.py expand C0011860 --rela may_treat,may_be_treated_by \
-        --sty "Pharmacologic Substance" --limit 20
+Look up CUIs from text/codes and expand related CUIs by relation or semantic
+type using a local SQLite UMLS index.
 """
 from __future__ import annotations
 
@@ -109,7 +101,7 @@ def expand(cui: str, rela=None, sty=None, limit: int = 50,
 
 
 def atc_class(prefix: str, tty=("IN",), con: sqlite3.Connection | None = None):
-    """按 ATC 类目取药物（成分级）。例如 atc_class('A10') 取降糖药。"""
+    """Return drugs under an ATC class prefix (ingredient level)."""
     con = con or connect()
     rows = con.execute(
         "SELECT code,cui,str,tty FROM atc WHERE code LIKE ? ORDER BY code",

@@ -1,7 +1,7 @@
-"""全局环境设置。
+"""Global environment setup.
 
-必须在 import transformers / huggingface_hub / spacy 之前被导入，所以由
-`modules/__init__.py` 在包初始化时自动加载。
+Loaded automatically when the package initializes so environment variables are
+set before optional ML libraries are imported.
 """
 import os
 

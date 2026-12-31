@@ -1,4 +1,9 @@
-"""新 32 题：在 4 种检索上下文上生成答案，并可用指定模型 judge（支持交叉判分/断点续跑）。"""
+"""Generate answers and judge key-point coverage for three-layer contexts.
+
+For each question and retrieval mode, the script answers from the delivered
+context and optionally evaluates the answer with a selected judge model.
+Dataset identity is supplied on the command line and included in output names.
+"""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from openai import AsyncOpenAI  # noqa: E402
-from config import OUTPUT_ROOT, LLM_BASE_URL, LLM_MODEL  # noqa: E402
+from config import OUTPUT_ROOT, LLM_BASE_URL, LLM_MODEL, resolve  # noqa: E402
+from common.run_spec import add_dataset_args, dataset_dir, output_file, validate_dataset_size  # noqa: E402
 from three_layer import core as v2  # noqa: E402
 from three_layer import budget as bmod  # noqa: E402
 from three_layer import retrieve as nq  # noqa: E402
@@ -88,33 +94,40 @@ covered 长度必须为 {len(points)}。"""
 
 
 async def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--base-url", default=LLM_BASE_URL)
     ap.add_argument("--model", default=LLM_MODEL)
     ap.add_argument("--tag", default="qwen3.8_27b")
-    ap.add_argument("--raw", default=str(OUTPUT_ROOT / "three_layer" / "newq_retrieval" / "raw_results_new.json"))
+    ap.add_argument("--raw", default=str(OUTPUT_ROOT / "three_layer" / "raw_results.json"))
     ap.add_argument("--contexts", default="", help="precomputed qid -> {mode: context} JSON")
-    ap.add_argument("--out-dir", default=str(OUTPUT_ROOT / "three_layer" / "newq_retrieval"))
+    ap.add_argument("--questions", default="", help="Question JSON file override")
+    ap.add_argument("--out-dir", default="", help="Output root; dataset identity subdirectory is created")
     ap.add_argument("--modes", default=",".join(MODES))
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--stage", choices=["answer", "judge", "both"], default="both")
     ap.add_argument("--judge-base-url", default="")
     ap.add_argument("--judge-model", default=LLM_MODEL)
     ap.add_argument("--no-disable-thinking", action="store_true")
+    add_dataset_args(ap)
     args = ap.parse_args()
 
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
-    out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = resolve(args.out_dir) if args.out_dir else OUTPUT_ROOT / "three_layer"
+    out_dir = dataset_dir(out_root, args); out_dir.mkdir(parents=True, exist_ok=True)
     if args.contexts:
         ctxs_raw = json.loads(Path(args.contexts).read_text(encoding="utf-8"))
+        validate_dataset_size(args, len(ctxs_raw), "questions in contexts")
         ctxs = {qid: {m: ctxs_raw[qid][m] for m in modes if m in ctxs_raw.get(qid, {})}
                 for qid in ctxs_raw}
         raw = None
     else:
         raw = json.loads(Path(args.raw).read_text(encoding="utf-8"))
+        validate_dataset_size(args, len(raw), "questions in raw results")
         ctxs = make_contexts(raw)
-    questions = {q["id"]: q for q in nq.load_new_questions()}
-    ans_path = out_dir / f"answers_new_{args.tag}.json"
+    question_list = nq.load_new_questions(args.questions or None)
+    validate_dataset_size(args, len(question_list), "questions")
+    questions = {q["id"]: q for q in question_list}
+    ans_path = output_file(out_root, args, "answers", args.tag)
     answers = json.loads(ans_path.read_text(encoding="utf-8")) if ans_path.exists() else {}
 
     act_client = AsyncOpenAI(api_key="no-need", base_url=args.base_url, timeout=600)
@@ -188,7 +201,7 @@ async def main():
                 "verdicts": dict(Counter(j["verdict"] for j in judged)),
             }
     if report:
-        (out_dir / f"answer_summary_new_{args.tag}.json").write_text(
+        output_file(out_root, args, "answer_summary", args.tag).write_text(
             json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
         print(json.dumps(report, ensure_ascii=False, indent=1), flush=True)
 

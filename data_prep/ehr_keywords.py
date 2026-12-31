@@ -1,8 +1,6 @@
-"""为 EHRNoteQA 的题抽低阶/高阶关键词（沿用 Hyper-RAG 的 keywords_extraction 提示词）。
+"""Extract low-level and high-level retrieval keywords for EHR questions.
 
-用法：
-    python scripts/ehrnoteqa_keywords.py --subset caches/ehrnoteqa/subset_30.json \
-        --out caches/ehrnoteqa/keywords.json
+Keywords are cached by question ID and skipped on reruns.
 """
 from __future__ import annotations
 
@@ -20,7 +18,7 @@ from data_prep.bench_keywords import load_prompt  # noqa: E402
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--subset", default=str(EHR_CACHE / "subset_30.json"))
+    ap.add_argument("--subset", default=str(EHR_CACHE / "subset.json"))
     ap.add_argument("--out", default=str(EHR_CACHE / "keywords.json"))
     ap.add_argument("--base-url", default=LLM_BASE_URL)
     ap.add_argument("--model", default=LLM_MODEL)

@@ -1,4 +1,4 @@
-"""HyperRAG native graph-query baseline (binary edges only)."""
+"""Binary-edge graph retrieval baseline for the three-layer pools."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,7 +12,7 @@ from three_layer import core as v2
 
 
 async def retrieve_graph_mode(pool, relation_kw: str, param):
-    """Reproduce HyperRAG operate.graph_query retrieval without an LLM keyword call."""
+    """Run binary-edge graph retrieval without an LLM keyword call."""
     if not relation_kw:
         return {"entities": [], "hyperedges": [], "text_units": []}
     results = await pool.relationships_vdb.query(relation_kw, top_k=param.top_k)
